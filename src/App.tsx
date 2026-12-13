@@ -17,6 +17,7 @@ import { AgentUsageView } from './components/AgentUsageView.tsx';
 import { BacklogSprintsView } from './components/BacklogSprintsView.tsx';
 import { CreateTaskModal } from './components/CreateTaskModal.tsx';
 import { ProjectModal } from './components/ProjectModal.tsx';
+import { ProjectSwitcher } from './components/ProjectSwitcher.tsx';
 import { ProjectsView } from './components/ProjectsView.tsx';
 import { SprintBoardView } from './components/SprintBoardView.tsx';
 import { TaskDrawer } from './components/TaskDrawer.tsx';
@@ -235,40 +236,19 @@ export default function App() {
         </div>
 
         <div className="border-b border-slate-200 px-3 py-3 dark:border-slate-800">
-          <label
-            htmlFor="project-switcher"
-            className="block px-2 text-[11px] font-medium uppercase tracking-wide text-slate-500 dark:text-slate-400"
-          >
-            Project
-          </label>
-          <div className="mt-1 flex items-center gap-1.5">
-            <select
-              id="project-switcher"
-              value={currentProjectId ?? ''}
-              disabled={projects.length === 0}
-              onChange={(e) => {
-                setSelectedProjectId(e.target.value);
-                setSelectedTaskId(null);
-              }}
-              className="min-w-0 flex-1 rounded-md border border-slate-200 bg-white px-2 py-1.5 text-sm text-slate-900 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-            >
-              {projects.length === 0 && <option value="">No projects</option>}
-              {projects.map((project) => (
-                <option key={project.id} value={project.id}>
-                  {project.key} · {project.name}
-                </option>
-              ))}
-            </select>
-            <button
-              type="button"
-              onClick={() => setProjectModal({ project: null })}
-              aria-label="Create project"
-              title="Create project"
-              className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-slate-200 text-slate-500 hover:bg-slate-100 hover:text-slate-900 dark:border-slate-700 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
-            >
-              <Plus className="h-4 w-4" aria-hidden="true" />
-            </button>
-          </div>
+          <ProjectSwitcher
+            projects={projects}
+            currentProject={currentProject}
+            onSelect={(projectId) => {
+              setSelectedProjectId(projectId);
+              setSelectedTaskId(null);
+            }}
+            onCreate={() => setProjectModal({ project: null })}
+            onManage={() => {
+              setActiveView('projects');
+              setMobileMenuOpen(false);
+            }}
+          />
         </div>
 
         <nav className="flex-1 space-y-1 px-3 py-4" aria-label="Primary navigation">
