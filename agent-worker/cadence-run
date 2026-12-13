@@ -1,0 +1,136 @@
+#!/usr/bin/env bash
+# Runs one Cadence task with an agent CLI.
+#
+#   printf %s "<prompt as base64>" | cadence-run <codex|claude-code|agy> [TASK-KEY] [BRANCH]
+#
+# The prompt arrives base64-encoded on stdin, so no part of it is ever parsed by a shell.
+# stdout is the agent's output; the exit code is the agent's exit code.
+#
+# Isolation (CADENCE_ISOLATION):
+#   clone  (default) Each task runs in its own clone of the workspace repo under CADENCE_RUNS_DIR,
+#          on branch BRANCH (default agent/<TASK-KEY>). Afterwards the changes are committed and
+#          the branch is pushed back to the workspace repo. Tasks run in parallel, CLIs included.
+#   shared Runs in the workspace itself, one task at a time (the old behaviour). Used as well for
+#          runs without a task key, and when the workspace is not a git repo with a commit.
+set -euo pipefail
+
+if [ -r /etc/cadence-agent.env ]; then . /etc/cadence-agent.env; fi
+
+agent="${1:-}"
+task_key="${2:-}"
+branch="${3:-}"
+workspace="${CADENCE_WORKSPACE:-/workspace}"
+runs_dir="${CADENCE_RUNS_DIR:-/runs}"
+isolation="${CADENCE_ISOLATION:-clone}"
+lock_wait="${CADENCE_LOCK_WAIT:-3600}"
+
+if [[ -n "$task_key" && ! "$task_key" =~ ^[A-Za-z0-9_-]{1,40}$ ]]; then
+  echo "cadence-run: invalid task key" >&2
+  exit 64
+fi
+
+prompt="$(base64 -d)" || { echo "cadence-run: stdin is not valid base64" >&2; exit 64; }
+if [ -z "${prompt//[[:space:]]/}" ]; then
+  echo "cadence-run: empty prompt" >&2
+  exit 64
+fi
+
+read -ra codex_args <<< "${CODEX_ARGS:---full-auto --skip-git-repo-check}"
+read -ra claude_args <<< "${CLAUDE_ARGS:---allowedTools Bash,Edit,Read,Write,mcp__cadence}"
+read -ra agy_args <<< "${AGY_ARGS:---dangerously-skip-permissions}"
+
+case "$agent" in
+  codex)       cmd=(codex exec "${codex_args[@]}" "$prompt") ;;
+  claude-code) cmd=(claude -p "$prompt" "${claude_args[@]}") ;;
+  agy)         cmd=(agy -p "$prompt" "${agy_args[@]}") ;;
+  *)
+    echo "cadence-run: unknown agent CLI '$agent' (use codex, claude-code or agy)" >&2
+    exit 64
+    ;;
+esac
+
+if ! command -v "${cmd[0]}" > /dev/null; then
+  echo "cadence-run: '${cmd[0]}' is not installed in the agent worker" >&2
+  exit 127
+fi
+
+if [ "$isolation" = "clone" ]; then
+  if [ -z "$task_key" ]; then
+    isolation=shared
+  elif ! git -C "$workspace" rev-parse --verify --quiet HEAD > /dev/null; then
+    echo "cadence-run: $workspace is not a git repo with a commit; running shared, one task at a time" >&2
+    isolation=shared
+  fi
+fi
+
+# ---- shared: one run at a time in the workspace itself ----
+if [ "$isolation" != "clone" ]; then
+  cd "$workspace"
+  exec 9>"/tmp/cadence-run.lock"
+  if ! flock -w "$lock_wait" 9; then
+    echo "cadence-run: another task held the workspace for ${lock_wait}s" >&2
+    exit 75
+  fi
+  echo "cadence-run: ${task_key:-task} -> $agent in $workspace (shared)" >&2
+  exec "${cmd[@]}" < /dev/null
+fi
+
+# ---- clone: a private checkout per task ----
+branch="${branch:-agent/$task_key}"
+if [[ ! "$branch" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$ ]] || ! git check-ref-format --branch "$branch" > /dev/null 2>&1; then
+  echo "cadence-run: invalid branch name '$branch'" >&2
+  exit 64
+fi
+run_dir="$runs_dir/$task_key"
+mkdir -p "$runs_dir"
+
+# The same task never runs twice at once; different tasks do not wait for each other.
+exec 9>"$runs_dir/.$task_key.lock"
+if ! flock -w "$lock_wait" 9; then
+  echo "cadence-run: $task_key is already running for ${lock_wait}s" >&2
+  exit 75
+fi
+
+# Progress goes to stderr: stdout is the agent's answer, which n8n reports as the summary.
+log() { echo "cadence-run: $*" >&2; }
+
+# A clone left by an earlier run (failed, or kept) is reused, so its uncommitted work survives.
+if [ ! -d "$run_dir/.git" ]; then
+  rm -rf "$run_dir"
+  git clone --quiet --no-hardlinks "$workspace" "$run_dir" >&2
+fi
+cd "$run_dir"
+git fetch --quiet origin >&2
+if git show-ref --verify --quiet "refs/heads/$branch"; then
+  git checkout --quiet "$branch" >&2
+elif git show-ref --verify --quiet "refs/remotes/origin/$branch"; then
+  git checkout --quiet -b "$branch" "origin/$branch" >&2
+else
+  # New work starts from the workspace's current HEAD.
+  git checkout --quiet -b "$branch" "$(git -C "$workspace" rev-parse HEAD)" >&2
+fi
+
+log "$task_key -> $agent in $run_dir on $branch"
+set +e
+"${cmd[@]}" < /dev/null
+code=$?
+set -e
+
+# Keep whatever the agent produced, success or not, on its branch in the workspace repo.
+git add -A
+if ! git diff --cached --quiet; then
+  git commit --quiet -m "$task_key: $agent run (exit $code)" >&2
+fi
+if git push --quiet origin "HEAD:refs/heads/$branch" >&2; then
+  # n8n reads this line to set the task's branch in Cadence.
+  echo
+  echo "CADENCE_BRANCH=$branch"
+  if [ "$code" -eq 0 ] && [ "${CADENCE_KEEP_RUNS:-false}" != "true" ]; then
+    cd /
+    rm -rf "$run_dir"
+  fi
+else
+  log "could not push $branch to $workspace; the work stays in $run_dir"
+  [ "$code" -eq 0 ] && code=73
+fi
+exit "$code"

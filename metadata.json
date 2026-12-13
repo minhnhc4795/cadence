@@ -1,0 +1,6 @@
+{
+  "name": "Cadence",
+  "description": "Real-time sprint board, backlog planner, velocity tracker, and agent CLI orchestration workspace for Codex, Claude Code, Agy, and local n8n pipelines.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}

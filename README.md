@@ -1,0 +1,192 @@
+<div align="center">
+<img width="1200" height="475" alt="GHBanner" src="https://ai.google.dev/static/site-assets/images/share-ais-513315318.png" />
+</div>
+
+# Cadence
+
+Cadence is a sprint board, backlog planner, and workspace for agent and n8n pipelines.
+
+Work is organized in **projects**. Each project has its own issue key (`CAD-101`, `MOB-7`), backlog, sprints, velocity, and activity feed. Team members, agent CLIs, and agent API tokens are shared across the workspace. Data lives in a self-hosted [Supabase](https://supabase.com) instance that runs as its own Docker Compose stack, separate from the dashboard.
+
+```
+supabase/docker-compose.yml          docker-compose.yml
+┌──────────────────────────────┐     ┌───────────────────┐
+│ kong :8000 ─► rest (PostgREST)│◄────│ cadence-dashboard │
+│      └─────► studio           │     └───────────────────┘
+│ db (Postgres) ◄─ migrate      │      joins network "cadence-supabase"
+└──────────────────────────────┘
+```
+
+## 1. Start Supabase
+
+Install Docker with the Compose plugin and Node.js (only to generate keys). Then run:
+
+```sh
+cd supabase
+node scripts/generate-keys.mjs      # writes supabase/.env with fresh secrets and JWTs
+docker compose up -d
+docker compose ps
+```
+
+- The `migrate` service applies `supabase/migrations/*.sql` on every `up`. The migrations are idempotent, so a migration you add later reaches existing databases too.
+- Host ports follow the docker-monitor grouping: Cadence owns 3000–3999, with the dashboard on 3001, Kong and Studio on 3010, and Postgres on 3020. Override them with `KONG_HTTP_PORT` and `POSTGRES_HOST_PORT` in `supabase/.env`.
+- Studio runs at <http://localhost:3010>. The user is `supabase` and the password is `DASHBOARD_PASSWORD` in `supabase/.env`.
+- Postgres listens on `127.0.0.1:3020` for `psql` access. The password is `POSTGRES_PASSWORD`.
+- Cadence tables have row level security enabled with no policies, so only the `service_role` key can read them. The anon key gets `permission denied`.
+- `docker compose down` keeps the `db_data` volume. `docker compose down -v` deletes all data.
+
+## 2. Start the dashboard
+
+From the repo root, copy `.env.example` to `.env`. Set `SUPABASE_SERVICE_ROLE_KEY` to the `SERVICE_ROLE_KEY` value from `supabase/.env`; `generate-keys.mjs` also prints it. Then run:
+
+```sh
+docker compose up --build -d
+docker compose logs -f cadence
+```
+
+Open [Cadence](http://localhost:3001). The dashboard joins the `cadence-supabase` network and reaches Supabase at `http://kong:8000`, so Supabase must already be running. On startup the server waits up to a minute for Supabase. It always creates the three agent CLI members (Codex CLI, Claude Code, Agy CLI). It seeds the demo project `CAD` into an empty database only when `CADENCE_SEED_DEMO=true`.
+
+Compose binds to `127.0.0.1` by default. Set `CADENCE_PORT` to change the host port. For a reverse proxy, configure `APP_URL` with the public URL, forward WebSocket upgrades for `/ws`, and set `WORKSPACE_PASSCODE` before exposing the dashboard.
+
+## Run locally
+
+Start Supabase as above. Then use Bun 1.4.5, set `SUPABASE_URL=http://localhost:3010` in `.env`, and run:
+
+```sh
+bun install --frozen-lockfile
+bun run dev
+```
+
+## Upgrading from the JSON store
+
+Earlier versions kept everything in `data/cadence-store.json` on the `cadence_data` volume. To move that workspace into Supabase as a project:
+
+```sh
+docker cp cadence-dashboard:/app/data/cadence-store.json ./cadence-store.json   # before replacing the old container
+docker compose up --build -d
+docker compose run --rm -v "$PWD/cadence-store.json:/tmp/store.json:ro" cadence \
+  bun scripts/import-json-store.ts /tmp/store.json --replace
+docker compose restart cadence
+```
+
+`--replace` deletes the existing project with the same key first, such as the seeded demo `CAD`. The import keeps issue keys and numbering, and keeps API tokens, so existing agents still authenticate. When the data is safe in Supabase, remove the old volume with `docker volume rm cadence_cadence_data`.
+
+## Agent API and projects
+
+`GET /api/v1/manifest` lists the endpoints. Calls that create or list project data take `project`, which is a key such as `CAD` or a project id, in the JSON body or query string:
+
+```sh
+curl -X POST "$CADENCE/api/v1/projects" -H "Authorization: Bearer $CADENCE_TOKEN" \
+  -H "Content-Type: application/json" -d '{"key":"MOB","name":"Mobile Checkout"}'
+
+curl -X POST "$CADENCE/api/v1/tasks" -H "Authorization: Bearer $CADENCE_TOKEN" \
+  -H "Content-Type: application/json" -d '{"project":"MOB","title":"Apple Pay button","agentCli":"codex","pipelineState":"queued"}'
+
+curl -X POST "$CADENCE/api/v1/pipeline/claim" -H "Authorization: Bearer $CADENCE_TOKEN" \
+  -H "Content-Type: application/json" -d '{"project":"MOB","agentCli":"codex"}'
+```
+
+- While the workspace has a single project, `project` may be omitted when creating tasks and sprints or reading velocity. Scripts written before projects existed keep working.
+- Task routes address a task by its key, which is unique across projects.
+- `pipeline/claim` without `project` takes queued work from every project. It hands out the oldest queued task first, and concurrent runners never receive the same task.
+- `pipeline/claim` with `taskId` (an id or key) claims that task unless a runner already holds it (`claimed` or `running`).
+
+## Dispatch trigger (dashboard → n8n)
+
+The workflow from **Agent & n8n Pipelines** starts with a **Webhook** trigger at `/webhook/cadence-dispatch`. Set `N8N_DISPATCH_WEBHOOK_URL` in `.env` to its production URL (n8n published on the host at 8010: `http://host.docker.internal:8010/webhook/cadence-dispatch`) and activate the workflow. The dashboard then calls it when a task assigned to an agent CLI (Codex CLI, Claude Code, Agy CLI):
+
+- moves into a status in `N8N_DISPATCH_STATUSES` (default `in_progress`), or
+- is assigned to an agent CLI while already in such a status, or
+- is queued with **Queue for n8n** or created with *Queue immediately*.
+
+Cadence marks the task `queued` and posts `{ event: "task.dispatch", taskKey, agentCli, projectKey, status, ... }`, signed with `X-Signature-256` when `N8N_WEBHOOK_SECRET` is set. n8n answers at once, claims that task by key and runs it over SSH. If n8n cannot be reached, the task is marked `failed` and the activity feed says why; move it again to retry. Updates from n8n itself never dispatch.
+
+## Agent worker (n8n over SSH)
+
+The workflow from **Agent & n8n Pipelines** runs agents through n8n's SSH node, on the `cadence-agent-worker` container in `agent-worker/`. The container has `sshd`, Codex CLI, Claude Code, Antigravity CLI (`agy`) and Bun. It mounts the repo at `/workspace`, and it joins n8n's network (`audiobook-net`) and the dashboard's network (`cadence_default`).
+
+```
+n8n ──claim──► cadence-dashboard
+ │
+ └─ SSH agent@cadence-agent-worker:2222
+      printf %s '<prompt base64>' | cadence-run claude-code CAD-12
+        └─► claude -p "…"  in /workspace
+ ◄── stdout, exit code ── n8n ──webhook complete/failed──► cadence-dashboard
+```
+
+1. Create a key for n8n and allow it on the worker:
+
+   ```sh
+   cd agent-worker
+   cp .env.example .env
+   ssh-keygen -t ed25519 -N "" -C n8n -f config/n8n_ed25519
+   cp config/n8n_ed25519.pub config/authorized_keys
+   docker compose up -d --build
+   ```
+
+   `config/` is ignored by git. Set `AGENT_WORKSPACE` in `agent-worker/.env` to work on another repo.
+
+2. Log in to the CLIs once, as the `agent` user. The logins are kept on the `agent_home` volume:
+
+   ```sh
+   docker exec -it -u agent cadence-agent-worker claude          # then /login
+   docker exec -it -u agent cadence-agent-worker codex login --device-auth
+   docker exec -it -u agent cadence-agent-worker agy login       # open the URL, paste the code back
+   ```
+
+   Alternatively, set `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` or `GEMINI_API_KEY` in `agent-worker/.env`. `agy` uses `GEMINI_API_KEY` only when `~/.gemini/antigravity-cli/settings.json` sets `"modelProvider": "gemini"`.
+
+3. In n8n, create an **SSH Private Key** credential named `Cadence Agent Worker`: host `cadence-agent-worker`, port `2222`, user `agent`, and the contents of `config/n8n_ed25519` as the private key. Create a **Header Auth** credential named `Cadence API Token` with name `Authorization` and value `Bearer <Agent API Token>` (n8n blocks `{{ $env }}` in expressions). Then import the workflow downloaded from **Agent & n8n Pipelines**.
+
+The SSH node reports the exit code to Cadence: `0` marks the task `complete` (In Review), anything else marks it `failed`. `cadence-run` runs one task at a time, and a run that is claimed while another is running waits up to `CADENCE_LOCK_WAIT` seconds. To change the CLI flags, set `CODEX_ARGS`, `CLAUDE_ARGS` and `AGY_ARGS`. `agy` runs with `--dangerously-skip-permissions` by default, because in headless mode it otherwise denies every tool that needs approval. To test the worker by hand:
+
+```sh
+ssh -i config/n8n_ed25519 -p 2222 agent@localhost
+printf %s 'Say hello' | base64 | ssh -i config/n8n_ed25519 -p 2222 agent@localhost cadence-run claude-code
+```
+
+## MCP server
+
+The dashboard also serves an [MCP](https://modelcontextprotocol.io) server at `/mcp` (Streamable HTTP, stateless), so agents such as Claude Code, Codex or n8n's MCP Client node can read and enter data. It uses the same Agent API Token as `/api/v1`: create one in **Agent & n8n Pipelines**, or set `AGENT_API_TOKEN`.
+
+Every tool calls the `/api/v1` API, so MCP writes are validated the same way, show up in the activity feed and update open dashboards live.
+
+| Tool | What it does |
+| --- | --- |
+| `cadence_list_projects`, `cadence_create_project` | List and create projects |
+| `cadence_list_members` | Member ids for `assigneeId` (humans and agent CLIs) |
+| `cadence_list_tasks`, `cadence_get_task` | Read tasks (filters: project, sprint, backlog, status, pipelineState, agentCli) |
+| `cadence_create_task`, `cadence_update_task`, `cadence_delete_task` | Create, change and delete tasks |
+| `cadence_list_sprints`, `cadence_create_sprint`, `cadence_update_sprint` | Plan, start and complete sprints |
+| `cadence_get_velocity` | Velocity and burndown of a project |
+
+**Agent & n8n Pipelines → MCP Server Settings** shows ready-to-copy settings for Claude Code, Codex, Agy and n8n's MCP Client Tool node, with the right URL for where the client runs. They fill in a token you just created on that page.
+
+| Client runs on | URL |
+| --- | --- |
+| This machine | `http://localhost:3001/mcp` |
+| `cadence-agent-worker`, or another container on `cadence_default` | `http://cadence-dashboard:3000/mcp` |
+| Other containers, such as n8n | `http://host.docker.internal:3001/mcp` |
+
+Claude Code:
+
+```sh
+claude mcp add --scope user --transport http cadence http://localhost:3001/mcp \
+  --header "Authorization: Bearer $CADENCE_TOKEN"
+```
+
+Codex:
+
+```sh
+codex mcp add cadence --url http://localhost:3001/mcp --bearer-token-env-var CADENCE_TOKEN
+```
+
+Agy (stored in `~/.gemini/config/mcp_config.json`; agy does not expand environment variables there):
+
+```sh
+agy mcp add --type http --header "Authorization: Bearer $CADENCE_TOKEN" cadence http://localhost:3001/mcp
+```
+
+In the agent worker, set `CADENCE_TOKEN` in `agent-worker/.env`. On every start the worker runs `cadence-mcp-setup`, which registers `http://cadence-dashboard:3000/mcp` as `cadence` for all three CLIs. `cadence-run` allows the MCP tools for Claude Code (`mcp__cadence`). Set `CADENCE_MCP=false` to skip the registration, or re-run it with `docker exec -u agent cadence-agent-worker cadence-mcp-setup`.
+
+The dashboard listens on `127.0.0.1` by default (`CADENCE_BIND_IP`), so from other machines `/mcp` is unreachable until you change `CADENCE_BIND_IP`.

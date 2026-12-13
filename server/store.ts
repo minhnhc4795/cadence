@@ -1,0 +1,671 @@
+import crypto from 'node:crypto';
+import { createClient, type SupabaseClient } from '@supabase/supabase-js';
+import type {
+  ActivityEvent,
+  AgentCliKind,
+  AgentRunMeta,
+  ApiTokenPublic,
+  PipelineState,
+  Project,
+  Sprint,
+  SprintStatus,
+  Task,
+  TaskPriority,
+  TaskStatus,
+  TaskType,
+  TeamMember,
+  VelocitySnapshot,
+  WorkspaceState,
+} from '../src/shared/types.ts';
+import { computeVelocity, hydrateSprints } from './metrics.ts';
+import { createSeedData } from './seed.ts';
+
+export type TokenScope = AgentCliKind | 'n8n' | 'all';
+
+export interface TaskPatch {
+  title?: string;
+  description?: string;
+  status?: TaskStatus;
+  priority?: TaskPriority;
+  type?: TaskType;
+  storyPoints?: number;
+  sprintId?: string | null;
+  assigneeId?: string | null;
+  labels?: string[];
+  repoBranch?: string;
+  prUrl?: string;
+  pipelineState?: PipelineState;
+  lastAgentRun?: AgentRunMeta;
+}
+
+export type TaskInput = TaskPatch & { title: string };
+
+export interface SprintPatch {
+  name?: string;
+  goal?: string;
+  status?: SprintStatus;
+  startDate?: string;
+  endDate?: string;
+}
+
+const ACTIVITY_LIMIT = 300;
+/** Ids and issue keys only ever contain these characters; anything else cannot match a row. */
+const REF_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
+
+export function hashSecret(raw: string): string {
+  return crypto.createHash('sha256').update(raw, 'utf8').digest('hex');
+}
+
+export function safeEqualHex(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+export class StoreError extends Error {
+  constructor(
+    message: string,
+    public readonly status = 500
+  ) {
+    super(message);
+  }
+}
+
+const shortId = (prefix: string, len = 8) => `${prefix}-${crypto.randomUUID().replace(/-/g, '').slice(0, len)}`;
+
+// ---------------------------------------------------------------------------
+// Row mappers (snake_case Postgres rows <-> camelCase API objects)
+// ---------------------------------------------------------------------------
+/* eslint-disable @typescript-eslint/no-explicit-any */
+type Row = Record<string, any>;
+
+const toProject = (r: Row): Project => ({
+  id: r.id,
+  key: r.key,
+  name: r.name,
+  description: r.description ?? '',
+  createdAt: r.created_at,
+});
+
+const toMember = (r: Row): TeamMember => ({
+  id: r.id,
+  name: r.name,
+  role: r.role ?? '',
+  kind: r.kind,
+  ...(r.cli_kind ? { cliKind: r.cli_kind } : {}),
+  ...(r.cli_binary ? { cliBinary: r.cli_binary } : {}),
+  ...(r.avatar_url ? { avatarUrl: r.avatar_url } : {}),
+});
+
+const fromMember = (m: TeamMember): Row => ({
+  id: m.id,
+  name: m.name,
+  role: m.role,
+  kind: m.kind,
+  cli_kind: m.cliKind ?? null,
+  cli_binary: m.cliBinary ?? null,
+  avatar_url: m.avatarUrl ?? null,
+});
+
+const toSprint = (r: Row): Sprint => ({
+  id: r.id,
+  projectId: r.project_id,
+  name: r.name,
+  goal: r.goal ?? '',
+  status: r.status,
+  startDate: r.start_date,
+  endDate: r.end_date,
+  committedPoints: r.committed_points ?? 0,
+  completedPoints: r.completed_points ?? 0,
+  ...(r.historical_agent_points != null ? { historicalAgentPoints: r.historical_agent_points } : {}),
+  ...(r.historical_human_points != null ? { historicalHumanPoints: r.historical_human_points } : {}),
+});
+
+const fromSprint = (s: Sprint): Row => ({
+  id: s.id,
+  project_id: s.projectId,
+  name: s.name,
+  goal: s.goal,
+  status: s.status,
+  start_date: s.startDate,
+  end_date: s.endDate,
+  committed_points: s.committedPoints,
+  completed_points: s.completedPoints,
+  historical_agent_points: s.historicalAgentPoints ?? null,
+  historical_human_points: s.historicalHumanPoints ?? null,
+});
+
+const toTask = (r: Row): Task => ({
+  id: r.id,
+  projectId: r.project_id,
+  key: r.key,
+  title: r.title,
+  description: r.description ?? '',
+  status: r.status,
+  priority: r.priority,
+  type: r.type,
+  storyPoints: r.story_points,
+  sprintId: r.sprint_id,
+  assigneeId: r.assignee_id,
+  labels: r.labels ?? [],
+  repoBranch: r.repo_branch ?? '',
+  prUrl: r.pr_url ?? '',
+  pipelineState: r.pipeline_state,
+  ...(r.last_agent_run ? { lastAgentRun: r.last_agent_run } : {}),
+  createdAt: r.created_at,
+  updatedAt: r.updated_at,
+  completedAt: r.completed_at,
+});
+
+const fromTask = (t: Task): Row => ({
+  id: t.id,
+  project_id: t.projectId,
+  key: t.key,
+  title: t.title,
+  description: t.description,
+  status: t.status,
+  priority: t.priority,
+  type: t.type,
+  story_points: t.storyPoints,
+  sprint_id: t.sprintId,
+  assignee_id: t.assigneeId,
+  labels: t.labels,
+  repo_branch: t.repoBranch,
+  pr_url: t.prUrl,
+  pipeline_state: t.pipelineState,
+  last_agent_run: t.lastAgentRun ?? null,
+  created_at: t.createdAt,
+  updated_at: t.updatedAt,
+  completed_at: t.completedAt,
+});
+
+const toActivity = (r: Row): ActivityEvent => ({
+  id: r.id,
+  projectId: r.project_id,
+  timestamp: r.occurred_at,
+  actorName: r.actor_name,
+  actorKind: r.actor_kind,
+  ...(r.agent_cli ? { agentCli: r.agent_cli } : {}),
+  action: r.action,
+  ...(r.task_key ? { taskKey: r.task_key } : {}),
+  ...(r.task_id ? { taskId: r.task_id } : {}),
+  ...(r.details ? { details: r.details } : {}),
+});
+
+const fromActivity = (a: ActivityEvent): Row => ({
+  id: a.id,
+  project_id: a.projectId,
+  occurred_at: a.timestamp,
+  actor_name: a.actorName,
+  actor_kind: a.actorKind,
+  agent_cli: a.agentCli ?? null,
+  action: a.action,
+  task_key: a.taskKey ?? null,
+  task_id: a.taskId ?? null,
+  details: a.details ?? null,
+});
+
+const toPublicToken = (r: Row): ApiTokenPublic => ({
+  id: r.id,
+  name: r.name,
+  prefix: r.prefix,
+  agentCli: r.agent_cli,
+  createdAt: r.created_at,
+  lastUsedAt: r.last_used_at,
+});
+
+function taskPatchToRow(patch: TaskPatch): Row {
+  const row: Row = {};
+  if (patch.title !== undefined) row.title = patch.title;
+  if (patch.description !== undefined) row.description = patch.description;
+  if (patch.status !== undefined) row.status = patch.status;
+  if (patch.priority !== undefined) row.priority = patch.priority;
+  if (patch.type !== undefined) row.type = patch.type;
+  if (patch.storyPoints !== undefined) row.story_points = patch.storyPoints;
+  if (patch.sprintId !== undefined) row.sprint_id = patch.sprintId;
+  if (patch.assigneeId !== undefined) row.assignee_id = patch.assigneeId;
+  if (patch.labels !== undefined) row.labels = patch.labels;
+  if (patch.repoBranch !== undefined) row.repo_branch = patch.repoBranch;
+  if (patch.prUrl !== undefined) row.pr_url = patch.prUrl;
+  if (patch.pipelineState !== undefined) row.pipeline_state = patch.pipelineState;
+  if (patch.lastAgentRun !== undefined) row.last_agent_run = patch.lastAgentRun;
+  return row;
+}
+
+/** Unwraps a Supabase result. Rows are untyped (no generated types); the mappers above give them shape. */
+function must(result: { data: unknown; error: { message: string; code?: string } | null }, what: string): any {
+  if (result.error) {
+    // 23505 = unique_violation
+    if (result.error.code === '23505') throw new StoreError(`${what}: already exists.`, 409);
+    throw new StoreError(`${what}: ${result.error.message}`);
+  }
+  return result.data;
+}
+
+// ---------------------------------------------------------------------------
+// Store
+// ---------------------------------------------------------------------------
+export class WorkspaceStore {
+  private readonly db: SupabaseClient;
+  private members: TeamMember[] = [];
+
+  constructor(url: string, serviceRoleKey: string) {
+    this.db = createClient(url, serviceRoleKey, {
+      auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
+    });
+  }
+
+  static fromEnv(): WorkspaceStore {
+    const url = process.env.SUPABASE_URL?.trim();
+    const key = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
+    if (!url || !key) {
+      throw new Error('SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY must be set. See README "Supabase".');
+    }
+    return new WorkspaceStore(url, key);
+  }
+
+  /** Waits for Supabase and the Cadence schema, then ensures the agent members (and the demo project, if enabled). */
+  public async init({ attempts = 30, delayMs = 2000 } = {}): Promise<void> {
+    for (let attempt = 1; ; attempt++) {
+      const { error } = await this.db.from('projects').select('id').limit(1);
+      if (!error) break;
+      if (attempt >= attempts) {
+        throw new Error(`Supabase is not reachable or the Cadence schema is missing: ${error.message}`);
+      }
+      console.log(`Waiting for Supabase (${attempt}/${attempts}): ${error.message}`);
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+
+    await this.seedIfEmpty();
+    await this.reloadMembers();
+  }
+
+  private async seedIfEmpty(): Promise<void> {
+    const seed = createSeedData();
+    // The agent CLI members route work to codex / claude-code / agy, so they always exist.
+    const agents = seed.members.filter((m) => m.kind === 'agent');
+    must(await this.db.from('members').upsert(agents.map(fromMember), { ignoreDuplicates: true }), 'Seed agent members');
+
+    // The demo project and its fictional team are opt-in: CADENCE_SEED_DEMO=true.
+    if (process.env.CADENCE_SEED_DEMO?.trim().toLowerCase() !== 'true') return;
+
+    const { count, error } = await this.db.from('projects').select('id', { count: 'exact', head: true });
+    if (error) throw new StoreError(`Count projects: ${error.message}`);
+    if ((count ?? 0) > 0) return;
+
+    console.log(`Empty database: seeding demo project ${seed.project.key}.`);
+    must(await this.db.from('members').upsert(seed.members.map(fromMember), { ignoreDuplicates: true }), 'Seed members');
+    must(
+      await this.db.from('projects').insert({
+        id: seed.project.id,
+        key: seed.project.key,
+        name: seed.project.name,
+        description: seed.project.description,
+        next_issue_number: seed.nextIssueNumber,
+        created_at: seed.project.createdAt,
+      }),
+      'Seed project'
+    );
+    must(await this.db.from('sprints').insert(seed.sprints.map(fromSprint)), 'Seed sprints');
+    must(await this.db.from('tasks').insert(seed.tasks.map(fromTask)), 'Seed tasks');
+    must(await this.db.from('activities').insert(seed.activities.map(fromActivity)), 'Seed activities');
+  }
+
+  private async reloadMembers(): Promise<void> {
+    const rows = must(await this.db.from('members').select('*').order('created_at'), 'Load members');
+    this.members = rows.map(toMember);
+  }
+
+  // ---- Members (workspace-wide, cached: they only change through the database) ----
+  public getMembers(): TeamMember[] {
+    return this.members;
+  }
+
+  public getMemberById(id: string | null | undefined): TeamMember | undefined {
+    if (!id) return undefined;
+    return this.members.find((m) => m.id === id);
+  }
+
+  public getMemberByAgentCli(cli: AgentCliKind): TeamMember | undefined {
+    return this.members.find((m) => m.kind === 'agent' && m.cliKind === cli);
+  }
+
+  // ---- Projects ----
+  public async listProjects(): Promise<Project[]> {
+    const rows = must(await this.db.from('projects').select('*').order('created_at'), 'List projects');
+    return rows.map(toProject);
+  }
+
+  /** Finds a project by id (`prj-...`) or key (`CAD`, case-insensitive). */
+  public async findProject(ref: string): Promise<Project | null> {
+    const trimmed = ref.trim();
+    if (!REF_PATTERN.test(trimmed)) return null;
+    const rows = must(
+      await this.db
+        .from('projects')
+        .select('*')
+        .or(`id.eq.${trimmed.toLowerCase()},key.eq.${trimmed.toUpperCase()}`)
+        .limit(1),
+      'Find project'
+    );
+    return rows[0] ? toProject(rows[0]) : null;
+  }
+
+  public async createProject(input: { key: string; name: string; description: string }): Promise<Project> {
+    const row = must(
+      await this.db
+        .from('projects')
+        .insert({ id: shortId('prj'), key: input.key, name: input.name, description: input.description })
+        .select('*')
+        .single(),
+      `Project key ${input.key}`
+    );
+    return toProject(row);
+  }
+
+  public async updateProject(id: string, patch: { name?: string; description?: string }): Promise<Project | null> {
+    const row: Row = {};
+    if (patch.name !== undefined) row.name = patch.name;
+    if (patch.description !== undefined) row.description = patch.description;
+    if (Object.keys(row).length === 0) return this.findProject(id);
+    const rows = must(await this.db.from('projects').update(row).eq('id', id).select('*'), 'Update project');
+    return rows[0] ? toProject(rows[0]) : null;
+  }
+
+  /** Deletes the project with its sprints, tasks and activity (ON DELETE CASCADE). */
+  public async deleteProject(id: string): Promise<Project | null> {
+    const rows = must(await this.db.from('projects').delete().eq('id', id).select('*'), 'Delete project');
+    return rows[0] ? toProject(rows[0]) : null;
+  }
+
+  // ---- API tokens (workspace-wide) ----
+  public async getPublicTokens(): Promise<ApiTokenPublic[]> {
+    const rows = must(
+      await this.db
+        .from('api_tokens')
+        .select('id, name, prefix, agent_cli, created_at, last_used_at')
+        .order('created_at', { ascending: false }),
+      'List tokens'
+    );
+    return rows.map(toPublicToken);
+  }
+
+  public async createApiToken(name: string, agentCli: TokenScope): Promise<{ record: ApiTokenPublic; plainToken: string }> {
+    const plainToken = `cad_live_${crypto.randomBytes(24).toString('hex')}`;
+    const row = must(
+      await this.db
+        .from('api_tokens')
+        .insert({
+          id: shortId('tok'),
+          name,
+          prefix: `${plainToken.slice(0, 14)}...`,
+          token_hash: hashSecret(plainToken),
+          agent_cli: agentCli,
+        })
+        .select('id, name, prefix, agent_cli, created_at, last_used_at')
+        .single(),
+      'Create token'
+    );
+    return { record: toPublicToken(row), plainToken };
+  }
+
+  public async revokeApiToken(id: string): Promise<boolean> {
+    const rows = must(await this.db.from('api_tokens').delete().eq('id', id).select('id'), 'Revoke token');
+    return rows.length > 0;
+  }
+
+  public async verifyExternalToken(rawToken: string): Promise<{ valid: boolean; tokenName?: string }> {
+    if (!rawToken || rawToken.length > 256) return { valid: false };
+    const candidateHash = hashSecret(rawToken);
+    const envToken = process.env.AGENT_API_TOKEN?.trim();
+    if (envToken && safeEqualHex(candidateHash, hashSecret(envToken))) {
+      return { valid: true, tokenName: 'Environment Token' };
+    }
+    // The lookup is by SHA-256 digest, so timing reveals nothing about the raw token.
+    const rows = must(
+      await this.db
+        .from('api_tokens')
+        .update({ last_used_at: new Date().toISOString() })
+        .eq('token_hash', candidateHash)
+        .select('name'),
+      'Verify token'
+    );
+    return rows[0] ? { valid: true, tokenName: rows[0].name } : { valid: false };
+  }
+
+  // ---- Tasks ----
+  public async findTask(ref: string): Promise<Task | null> {
+    const trimmed = ref.trim();
+    if (!REF_PATTERN.test(trimmed)) return null;
+    const rows = must(
+      await this.db
+        .from('tasks')
+        .select('*')
+        .or(`id.eq.${trimmed.toLowerCase()},key.eq.${trimmed.toUpperCase()}`)
+        .limit(1),
+      'Find task'
+    );
+    return rows[0] ? toTask(rows[0]) : null;
+  }
+
+  public async listTasks(projectId?: string): Promise<Task[]> {
+    let query = this.db.from('tasks').select('*').order('created_at', { ascending: false });
+    if (projectId) query = query.eq('project_id', projectId);
+    return must(await query, 'List tasks').map(toTask);
+  }
+
+  public async createTask(projectId: string, input: TaskInput): Promise<Task> {
+    const project = must(await this.db.from('projects').select('key').eq('id', projectId).maybeSingle(), 'Load project');
+    if (!project) throw new StoreError('Project not found.', 404);
+    const num = must(await this.db.rpc('cadence_next_issue_number', { p_project_id: projectId }), 'Reserve issue number');
+
+    const nowIso = new Date().toISOString();
+    const status: TaskStatus = input.status ?? 'todo';
+    const task: Task = {
+      id: shortId('tsk'),
+      projectId,
+      key: `${project.key}-${num}`,
+      title: input.title,
+      description: input.description ?? '',
+      status,
+      priority: input.priority ?? 'medium',
+      type: input.type ?? 'task',
+      storyPoints: input.storyPoints ?? 3,
+      sprintId: input.sprintId ?? null,
+      assigneeId: input.assigneeId ?? null,
+      labels: input.labels ?? [],
+      repoBranch: input.repoBranch ?? '',
+      prUrl: input.prUrl ?? '',
+      pipelineState: input.pipelineState ?? 'idle',
+      ...(input.lastAgentRun ? { lastAgentRun: input.lastAgentRun } : {}),
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      completedAt: status === 'done' ? nowIso : null,
+    };
+    const row = must(await this.db.from('tasks').insert(fromTask(task)).select('*').single(), 'Create task');
+    return toTask(row);
+  }
+
+  public async updateTask(id: string, patch: TaskPatch, previous?: Task): Promise<Task | null> {
+    const row = taskPatchToRow(patch);
+    const nowIso = new Date().toISOString();
+    row.updated_at = nowIso;
+    if (patch.status !== undefined) {
+      row.completed_at = patch.status === 'done' ? (previous?.status === 'done' ? previous.completedAt : nowIso) : null;
+    }
+    const rows = must(await this.db.from('tasks').update(row).eq('id', id).select('*'), 'Update task');
+    return rows[0] ? toTask(rows[0]) : null;
+  }
+
+  public async deleteTask(id: string): Promise<Task | null> {
+    const rows = must(await this.db.from('tasks').delete().eq('id', id).select('*'), 'Delete task');
+    return rows[0] ? toTask(rows[0]) : null;
+  }
+
+  public async claimNextQueuedTask(options: {
+    projectId?: string;
+    agentCli?: AgentCliKind;
+    taskRef?: string;
+    workflowRunId?: string;
+  }): Promise<{ task: Task; agentCli: AgentCliKind } | null> {
+    if (options.taskRef && !REF_PATTERN.test(options.taskRef)) return null;
+    const rows = must(
+      await this.db.rpc('cadence_claim_next_task', {
+        p_project_id: options.projectId ?? null,
+        p_agent_cli: options.agentCli ?? null,
+        p_task_ref: options.taskRef ?? null,
+        p_workflow_run_id: options.workflowRunId ?? null,
+      }),
+      'Claim task'
+    ) as { task_id: string; agent_cli: AgentCliKind }[] | null;
+    if (!rows?.[0]) return null;
+    const task = await this.findTask(rows[0].task_id);
+    return task ? { task, agentCli: rows[0].agent_cli } : null;
+  }
+
+  // ---- Sprints ----
+  public async listSprints(projectId?: string): Promise<Sprint[]> {
+    let sprintQuery = this.db.from('sprints').select('*').order('start_date');
+    if (projectId) sprintQuery = sprintQuery.eq('project_id', projectId);
+    const [sprints, tasks] = await Promise.all([
+      sprintQuery.then((r) => must(r, 'List sprints').map(toSprint)),
+      this.listTasks(projectId),
+    ]);
+    return hydrateSprints(sprints, tasks);
+  }
+
+  public async getSprint(id: string): Promise<Sprint | null> {
+    if (!REF_PATTERN.test(id)) return null;
+    const row = must(await this.db.from('sprints').select('*').eq('id', id).maybeSingle(), 'Load sprint');
+    return row ? toSprint(row) : null;
+  }
+
+  public async createSprint(
+    projectId: string,
+    input: { name: string; goal: string; startDate: string; endDate: string }
+  ): Promise<Sprint> {
+    const sprint: Sprint = {
+      id: shortId('spr', 6),
+      projectId,
+      name: input.name,
+      goal: input.goal,
+      status: 'planned',
+      startDate: input.startDate,
+      endDate: input.endDate,
+      committedPoints: 0,
+      completedPoints: 0,
+    };
+    const row = must(await this.db.from('sprints').insert(fromSprint(sprint)).select('*').single(), 'Create sprint');
+    return toSprint(row);
+  }
+
+  public async updateSprint(sprintId: string, patch: SprintPatch): Promise<{ sprint: Sprint; rolledTasks: Task[] } | null> {
+    const sprint = await this.getSprint(sprintId);
+    if (!sprint) return null;
+
+    const row: Row = {};
+    if (patch.name !== undefined) row.name = patch.name;
+    if (patch.goal !== undefined) row.goal = patch.goal;
+    if (patch.startDate !== undefined) row.start_date = patch.startDate;
+    if (patch.endDate !== undefined) row.end_date = patch.endDate;
+
+    let rolledTasks: Task[] = [];
+    if (patch.status && patch.status !== sprint.status) {
+      row.status = patch.status;
+      if (patch.status === 'active') {
+        // One active sprint per project (also enforced by a unique index).
+        must(
+          await this.db
+            .from('sprints')
+            .update({ status: 'completed' })
+            .eq('project_id', sprint.projectId)
+            .eq('status', 'active')
+            .neq('id', sprint.id),
+          'Close active sprint'
+        );
+      } else if (patch.status === 'completed') {
+        // Freeze metrics, then move unfinished work back to the backlog.
+        const sprintTasks: Task[] = must(await this.db.from('tasks').select('*').eq('sprint_id', sprint.id), 'Load sprint tasks').map(toTask);
+        const done = sprintTasks.filter((t) => t.status === 'done');
+        const agentPoints = done
+          .filter((t) => this.getMemberById(t.assigneeId)?.kind === 'agent')
+          .reduce((s, t) => s + t.storyPoints, 0);
+        row.committed_points = sprintTasks.reduce((s, t) => s + t.storyPoints, 0);
+        row.completed_points = done.reduce((s, t) => s + t.storyPoints, 0);
+        row.historical_agent_points = agentPoints;
+        row.historical_human_points = row.completed_points - agentPoints;
+
+        const unfinishedIds = sprintTasks.filter((t) => t.status !== 'done').map((t) => t.id);
+        if (unfinishedIds.length > 0) {
+          rolledTasks = must(
+            await this.db
+              .from('tasks')
+              .update({ sprint_id: null, updated_at: new Date().toISOString() })
+              .in('id', unfinishedIds)
+              .select('*'),
+            'Roll over tasks'
+          ).map(toTask);
+        }
+      }
+    }
+
+    if (Object.keys(row).length > 0) {
+      must(await this.db.from('sprints').update(row).eq('id', sprint.id), 'Update sprint');
+    }
+    const hydrated = (await this.listSprints(sprint.projectId)).find((s) => s.id === sprint.id) ?? sprint;
+    return { sprint: hydrated, rolledTasks };
+  }
+
+  // ---- Activity ----
+  public async addActivity(input: Omit<ActivityEvent, 'id' | 'timestamp'>): Promise<ActivityEvent> {
+    const event: ActivityEvent = { ...input, id: shortId('act'), timestamp: new Date().toISOString() };
+    must(await this.db.from('activities').insert(fromActivity(event)), 'Record activity');
+    return event;
+  }
+
+  // ---- Aggregates ----
+  public async getVelocity(projectId: string): Promise<VelocitySnapshot> {
+    const [sprints, tasks] = await Promise.all([
+      this.db.from('sprints').select('*').eq('project_id', projectId).order('start_date').then((r) => must(r, 'List sprints').map(toSprint)),
+      this.listTasks(projectId),
+    ]);
+    return computeVelocity(sprints, tasks, this.members);
+  }
+
+  public async getWorkspaceState(): Promise<WorkspaceState> {
+    const [projects, sprintRows, tasks, activityRows, tokens] = await Promise.all([
+      this.listProjects(),
+      this.db.from('sprints').select('*').order('start_date').then((r) => must(r, 'List sprints')),
+      this.listTasks(),
+      this.db
+        .from('activities')
+        .select('*')
+        .order('occurred_at', { ascending: false })
+        .limit(ACTIVITY_LIMIT)
+        .then((r) => must(r, 'List activity')),
+      this.getPublicTokens(),
+    ]);
+    const rawSprints: Sprint[] = sprintRows.map(toSprint);
+
+    const velocityByProject: Record<string, VelocitySnapshot> = {};
+    for (const project of projects) {
+      velocityByProject[project.id] = computeVelocity(
+        rawSprints.filter((s) => s.projectId === project.id),
+        tasks.filter((t) => t.projectId === project.id),
+        this.members
+      );
+    }
+
+    return {
+      projects,
+      members: this.members,
+      sprints: hydrateSprints(rawSprints, tasks),
+      tasks,
+      activities: activityRows.map(toActivity),
+      velocityByProject,
+      tokens,
+      envTokenConfigured: Boolean(process.env.AGENT_API_TOKEN?.trim()),
+    };
+  }
+}

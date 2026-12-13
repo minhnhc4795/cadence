@@ -1,0 +1,162 @@
+{
+  "name": "Cadence — Local Agent CLI Dispatcher",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "cadence-dispatch",
+        "responseMode": "onReceived",
+        "options": {}
+      },
+      "id": "trigger-dispatch-webhook",
+      "name": "Cadence Dispatch Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        180,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://host.docker.internal:3001/api/v1/pipeline/claim",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ workerName: \"local-n8n-runner\", taskId: $json.body.taskKey, agentCli: $json.body.agentCli, workflowRunId: \"n8n-\" + $execution.id }) }}",
+        "options": {}
+      },
+      "id": "http-claim",
+      "name": "Claim Dispatched Task",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "credentials": {
+        "httpHeaderAuth": {
+          "name": "Cadence API Token"
+        }
+      },
+      "position": [
+        420,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{ $json.claimed }}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "id": "if-claimed",
+      "name": "Has Claimed Task?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        660,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "authentication": "privateKey",
+        "command": "={{ \"printf %s '\" + $json.prompt.base64Encode() + \"' | cadence-run \" + $json.agentCli + \" \" + $json.task.key + (/^[A-Za-z0-9][A-Za-z0-9._\\/-]{0,99}$/.test($json.task.repoBranch || \"\") ? \" \" + $json.task.repoBranch : \"\") }}",
+        "cwd": "/workspace"
+      },
+      "id": "ssh-agent-worker",
+      "name": "Run Agent CLI on Worker (SSH)",
+      "type": "n8n-nodes-base.ssh",
+      "typeVersion": 1,
+      "position": [
+        900,
+        280
+      ],
+      "onError": "continueRegularOutput",
+      "credentials": {
+        "sshPrivateKey": {
+          "name": "Cadence Agent Worker"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://host.docker.internal:3001/api/v1/webhooks/n8n",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ event: $json.code === 0 ? \"complete\" : \"failed\", taskKey: $(\"Claim Dispatched Task\").item.json.task.key, agentCli: $(\"Claim Dispatched Task\").item.json.agentCli, status: \"in_review\", repoBranch: (String($json.stdout || \"\").match(/^CADENCE_BRANCH=(\\S+)$/m) || [])[1], summary: String(($json.code === 0 ? $json.stdout : ($json.stderr || $json.stdout || $json.error)) || \"Agent execution finished\").slice(-600), exitCode: $json.code ?? 1 }) }}",
+        "options": {}
+      },
+      "id": "http-report",
+      "name": "Report Completion to Cadence",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "credentials": {
+        "httpHeaderAuth": {
+          "name": "Cadence API Token"
+        }
+      },
+      "position": [
+        1160,
+        280
+      ]
+    }
+  ],
+  "connections": {
+    "Cadence Dispatch Webhook": {
+      "main": [
+        [
+          {
+            "node": "Claim Dispatched Task",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Claim Dispatched Task": {
+      "main": [
+        [
+          {
+            "node": "Has Claimed Task?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Has Claimed Task?": {
+      "main": [
+        [
+          {
+            "node": "Run Agent CLI on Worker (SSH)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "Run Agent CLI on Worker (SSH)": {
+      "main": [
+        [
+          {
+            "node": "Report Completion to Cadence",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  }
+}

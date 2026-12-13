@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# Registers the Cadence MCP server with Claude Code, Codex and agy for the `agent` user.
+# The entrypoint runs it on every start, so a changed CADENCE_URL or CADENCE_TOKEN takes effect
+# on restart. Run it by hand with:  docker exec -u agent cadence-agent-worker cadence-mcp-setup
+set -uo pipefail
+
+if [ -r /etc/cadence-agent.env ]; then . /etc/cadence-agent.env; fi
+
+name="${CADENCE_MCP_NAME:-cadence}"
+url="${CADENCE_URL:-http://cadence-dashboard:3000}"
+url="${url%/}/mcp"
+
+if [ -z "${CADENCE_TOKEN:-}" ]; then
+  echo "cadence-mcp-setup: CADENCE_TOKEN is empty; skipping MCP setup." >&2
+  exit 0
+fi
+
+status=0
+step() {
+  local label="$1"; shift
+  if timeout 30 "$@" > /dev/null 2>&1; then
+    echo "cadence-mcp-setup: $label -> $url"
+  else
+    echo "cadence-mcp-setup: $label failed" >&2
+    status=1
+  fi
+}
+
+# Claude Code keeps the header in ~/.claude.json (user scope, every project).
+if command -v claude > /dev/null; then
+  timeout 30 claude mcp remove --scope user "$name" > /dev/null 2>&1
+  step "claude-code" claude mcp add --scope user --transport http "$name" "$url" \
+    --header "Authorization: Bearer $CADENCE_TOKEN"
+fi
+
+# Codex reads the token from CADENCE_TOKEN at run time, which cadence-run exports.
+if command -v codex > /dev/null; then
+  timeout 30 codex mcp remove "$name" > /dev/null 2>&1
+  step "codex" codex mcp add "$name" --url "$url" --bearer-token-env-var CADENCE_TOKEN
+fi
+
+# agy keeps the header in ~/.gemini/config/mcp_config.json.
+if command -v agy > /dev/null; then
+  step "agy" agy mcp add --type http --header "Authorization: Bearer $CADENCE_TOKEN" "$name" "$url"
+fi
+
+exit $status

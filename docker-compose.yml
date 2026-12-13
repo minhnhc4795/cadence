@@ -1,0 +1,38 @@
+# Cadence dashboard. Supabase runs separately (supabase/docker-compose.yml); start it first,
+# because this compose joins its network to reach the API gateway at http://kong:8000.
+services:
+  cadence:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: cadence-dashboard
+    init: true
+    ports:
+      - "${CADENCE_BIND_IP:-127.0.0.1}:${CADENCE_PORT:-3001}:3000"
+    environment:
+      NODE_ENV: production
+      APP_URL: ${APP_URL:-}
+      SUPABASE_URL: ${SUPABASE_URL:-http://kong:8000}
+      SUPABASE_SERVICE_ROLE_KEY: ${SUPABASE_SERVICE_ROLE_KEY:?Set SUPABASE_SERVICE_ROLE_KEY in .env (see supabase/.env)}
+      # Optional: set a static Bearer token for local n8n / CLI agents
+      AGENT_API_TOKEN: ${AGENT_API_TOKEN:-}
+      # Optional: enforce X-Signature-256 HMAC verification on /api/v1/webhooks/n8n
+      N8N_WEBHOOK_SECRET: ${N8N_WEBHOOK_SECRET:-}
+      # Optional: n8n Webhook trigger the dashboard calls when an agent task is moved/assigned
+      N8N_DISPATCH_WEBHOOK_URL: ${N8N_DISPATCH_WEBHOOK_URL:-}
+      N8N_DISPATCH_STATUSES: ${N8N_DISPATCH_STATUSES:-in_progress}
+      # Optional: require passcode sign-in to access the web UI
+      WORKSPACE_PASSCODE: ${WORKSPACE_PASSCODE:-}
+      # Optional: seed the demo project CAD into an empty database (true/false)
+      CADENCE_SEED_DEMO: ${CADENCE_SEED_DEMO:-false}
+    networks:
+      - default
+      - supabase
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    restart: unless-stopped
+
+networks:
+  supabase:
+    name: ${SUPABASE_NETWORK:-cadence-supabase}
+    external: true

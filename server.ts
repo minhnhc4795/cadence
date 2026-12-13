@@ -1,0 +1,1116 @@
+import crypto from 'node:crypto';
+import http from 'node:http';
+import path from 'node:path';
+import dotenv from 'dotenv';
+import express, { type NextFunction, type Request, type RequestHandler, type Response } from 'express';
+import { WebSocket, WebSocketServer } from 'ws';
+import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+import { createCadenceMcpServer } from './server/mcp.ts';
+import { buildAgentPrompt, buildCliCommand, buildN8nWorkflowJson } from './src/shared/agentCommands.ts';
+import type {
+  AgentCliKind,
+  PipelineState,
+  Project,
+  RealtimeMessage,
+  SprintStatus,
+  Task,
+  TaskPriority,
+  TaskStatus,
+  TaskType,
+} from './src/shared/types.ts';
+import {
+  StoreError,
+  WorkspaceStore,
+  hashSecret,
+  safeEqualHex,
+  type SprintPatch,
+  type TaskPatch,
+  type TokenScope,
+} from './server/store.ts';
+
+dotenv.config();
+
+const PORT = 3000;
+const REALTIME_SESSION_COOKIE = 'cadence_realtime_session';
+const VALID_STATUSES = new Set<TaskStatus>(['todo', 'in_progress', 'in_review', 'done']);
+const VALID_PRIORITIES = new Set<TaskPriority>(['low', 'medium', 'high', 'urgent']);
+const VALID_TYPES = new Set<TaskType>(['story', 'bug', 'task', 'chore']);
+const VALID_AGENTS = new Set<AgentCliKind>(['codex', 'claude-code', 'agy']);
+const VALID_PIPELINE_STATES = new Set<PipelineState>([
+  'idle',
+  'queued',
+  'claimed',
+  'running',
+  'completed',
+  'failed',
+]);
+const VALID_SPRINT_STATUSES = new Set<SprintStatus>(['planned', 'active', 'completed']);
+const PROJECT_KEY_PATTERN = /^[A-Z][A-Z0-9]{1,9}$/;
+const DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
+
+type Actor = { name: string; kind: 'human' | 'agent' | 'n8n'; agentCli?: AgentCliKind };
+const WORKSPACE_USER: Actor = { name: 'Workspace User', kind: 'human' };
+
+/** An error that becomes a JSON response with the given status. */
+class HttpError extends Error {
+  constructor(
+    public readonly status: number,
+    message: string
+  ) {
+    super(message);
+  }
+}
+
+function sanitizeString(value: unknown, maxLen: number): string {
+  if (typeof value !== 'string') return '';
+  return value.trim().slice(0, maxLen);
+}
+
+function sanitizeSafeUrl(value: unknown): string {
+  if (typeof value !== 'string') return '';
+  const trimmed = value.trim().slice(0, 500);
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.toString();
+    }
+    return '';
+  } catch {
+    return '';
+  }
+}
+
+function sanitizeLabels(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value
+    .filter((item): item is string => typeof item === 'string')
+    .map((s) => s.trim().toLowerCase().slice(0, 24))
+    .filter(Boolean)
+    .slice(0, 6);
+}
+
+function sanitizeDate(value: unknown): string {
+  const raw = sanitizeString(value, 20);
+  return DATE_PATTERN.test(raw) && !Number.isNaN(Date.parse(raw)) ? raw : '';
+}
+
+function parseStoryPoints(value: unknown): number | undefined {
+  if (value === undefined || value === null || value === '') return undefined;
+  const num = Number(value);
+  if (!Number.isFinite(num) || num < 0 || num > 40) return undefined;
+  return Math.round(num);
+}
+
+function getBaseUrl(req: Request): string {
+  if (process.env.APP_URL && process.env.APP_URL !== 'MY_APP_URL') {
+    return process.env.APP_URL.replace(/\/+$/, '');
+  }
+  const proto = req.header('x-forwarded-proto') || req.protocol || 'http';
+  const host = req.header('x-forwarded-host') || req.header('host') || `localhost:${PORT}`;
+  return `${proto}://${host}`;
+}
+
+/** Express 4 does not catch rejected promises; route them to the error handler. */
+const route =
+  (handler: (req: Request, res: Response, next: NextFunction) => Promise<void>): RequestHandler =>
+  (req, res, next) => {
+    handler(req, res, next).catch(next);
+  };
+
+/** The project reference a request carries: `project`, `projectKey` or `projectId`, in body or query. */
+function projectRefOf(req: Request): string {
+  const source = { ...(req.query as Record<string, unknown>), ...(req.body ?? {}) };
+  return sanitizeString(source.project ?? source.projectKey ?? source.projectId, 64);
+}
+
+async function startServer() {
+  const store = WorkspaceStore.fromEnv();
+  await store.init();
+
+  const app = express();
+  app.set('trust proxy', true);
+  app.use(express.json({ limit: '256kb' }));
+
+  const activeUiSessions = new Set<string>();
+
+  const httpServer = http.createServer(app);
+  const wss = new WebSocketServer({
+    server: httpServer,
+    path: '/ws',
+    verifyClient: ({ origin, req }: { origin: string; req: http.IncomingMessage }) => {
+      if (origin) {
+        const canonicalUrl = process.env.APP_URL;
+        try {
+          const browserOrigin = new URL(origin);
+          if (canonicalUrl && canonicalUrl !== 'MY_APP_URL') {
+            if (browserOrigin.origin !== new URL(canonicalUrl).origin) return false;
+          } else if (browserOrigin.host !== req.headers.host) {
+            return false;
+          }
+        } catch {
+          return false;
+        }
+      }
+
+      if (!isPasscodeRequired()) return true;
+      const cookiePrefix = `${REALTIME_SESSION_COOKIE}=`;
+      const cookie = req.headers.cookie
+        ?.split(';')
+        .map((part) => part.trim())
+        .find((part) => part.startsWith(cookiePrefix));
+      return Boolean(cookie && activeUiSessions.has(cookie.slice(cookiePrefix.length)));
+    },
+  });
+
+  function broadcast(message: RealtimeMessage): void {
+    const serialized = JSON.stringify(message);
+    for (const client of wss.clients) {
+      if (client.readyState === WebSocket.OPEN) {
+        client.send(serialized);
+      }
+    }
+  }
+
+  wss.on('connection', (socket) => {
+    store
+      .getWorkspaceState()
+      .then((payload) => socket.send(JSON.stringify({ type: 'init', payload } satisfies RealtimeMessage)))
+      .catch((err) => {
+        console.error('Failed to send initial workspace state:', err);
+        socket.close(1011, 'Workspace unavailable');
+      });
+  });
+
+  async function recordActivity(input: Parameters<WorkspaceStore['addActivity']>[0]) {
+    const activity = await store.addActivity(input);
+    broadcast({ type: 'activity:created', payload: activity });
+    return activity;
+  }
+
+  /**
+   * Resolves the project of a request. With `fallbackToOnly`, a workspace that has exactly one
+   * project needs no reference, so single-project agent scripts keep working unchanged.
+   */
+  async function resolveProject(req: Request, { required = true, fallbackToOnly = true } = {}): Promise<Project | null> {
+    const ref = projectRefOf(req);
+    if (ref) {
+      const project = await store.findProject(ref);
+      if (!project) throw new HttpError(404, `Project '${ref}' not found.`);
+      return project;
+    }
+    if (fallbackToOnly) {
+      const projects = await store.listProjects();
+      if (projects.length === 1) return projects[0];
+    }
+    if (required) {
+      throw new HttpError(400, 'Specify the project with "project" (key such as CAD, or id).');
+    }
+    return null;
+  }
+
+  // Auth helper for optional workspace passcode mode
+  function isPasscodeRequired(): boolean {
+    return Boolean(process.env.WORKSPACE_PASSCODE?.trim());
+  }
+
+  function requireWorkspaceAccess(req: Request, res: Response, next: NextFunction): void {
+    if (isPasscodeRequired()) {
+      const authHeader = req.header('authorization') || '';
+      const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+      if (!token || !activeUiSessions.has(token)) {
+        res.status(401).json({ error: 'Workspace sign-in required.' });
+        return;
+      }
+      next();
+      return;
+    }
+
+    // Same-origin CSRF defense for mutation routes in local workspace mode
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      const customHeader = req.header('x-requested-with');
+      if (customHeader !== 'CadenceUI') {
+        res.status(403).json({ error: 'Missing required X-Requested-With header.' });
+        return;
+      }
+    }
+    next();
+  }
+
+  const requireExternalAgentAuth = route(async (req, res, next) => {
+    const authHeader = req.header('authorization') || '';
+    const bearerToken = authHeader.startsWith('Bearer ')
+      ? authHeader.slice(7).trim()
+      : (req.header('x-agent-token') || '').trim();
+
+    if (!bearerToken) {
+      res.status(401).json({
+        error: 'Missing Bearer token. Create an Agent API Token in Cadence -> Agent & n8n Pipelines.',
+      });
+      return;
+    }
+
+    const result = await store.verifyExternalToken(bearerToken);
+    if (!result.valid) {
+      res.status(403).json({ error: 'Invalid or revoked Agent API Token.' });
+      return;
+    }
+
+    // Enforce HMAC-SHA256 verification on inbound n8n webhook when N8N_WEBHOOK_SECRET is configured
+    const webhookSecret = process.env.N8N_WEBHOOK_SECRET?.trim();
+    const providedSig = req.header('x-signature-256');
+    const isWebhookRoute = req.path === '/api/v1/webhooks/n8n';
+    if (webhookSecret && (isWebhookRoute || providedSig)) {
+      if (!providedSig) {
+        res.status(401).json({ error: 'Missing X-Signature-256 header required by N8N_WEBHOOK_SECRET.' });
+        return;
+      }
+      const expected =
+        'sha256=' +
+        crypto.createHmac('sha256', webhookSecret).update(JSON.stringify(req.body ?? {})).digest('hex');
+      if (!safeEqualHex(providedSig, expected)) {
+        res.status(403).json({ error: 'Invalid webhook HMAC signature.' });
+        return;
+      }
+    }
+
+    next();
+  });
+
+  // ---- Workspace Auth Status & Login (only enforced if WORKSPACE_PASSCODE env var is set) ----
+  app.get('/api/auth/status', (_req, res) => {
+    res.json({ passcodeRequired: isPasscodeRequired() });
+  });
+
+  app.post('/api/auth/login', (req, res) => {
+    if (!isPasscodeRequired()) {
+      res.json({ ok: true, token: null });
+      return;
+    }
+    const supplied = typeof req.body?.passcode === 'string' ? req.body.passcode : '';
+    const expected = process.env.WORKSPACE_PASSCODE?.trim() ?? '';
+    if (!supplied || !safeEqualHex(hashSecret(supplied), hashSecret(expected))) {
+      res.status(401).json({ error: 'Invalid workspace passcode.' });
+      return;
+    }
+    const sessionToken = crypto.randomBytes(32).toString('hex');
+    activeUiSessions.add(sessionToken);
+    res.cookie(REALTIME_SESSION_COOKIE, sessionToken, {
+      path: '/ws',
+      httpOnly: true,
+      sameSite: 'strict',
+      secure: req.secure,
+    });
+    res.json({ ok: true, token: sessionToken });
+  });
+
+  // ---- Public Readiness & Agent Manifest ----
+  app.get('/api/v1/health', (_req, res) => {
+    res.json({ ok: true, service: 'cadence', timestamp: new Date().toISOString() });
+  });
+
+  app.get('/api/v1/manifest', (req, res) => {
+    const base = getBaseUrl(req);
+    res.json({
+      service: 'Cadence Agent & n8n API',
+      baseUrl: `${base}/api/v1`,
+      authentication: 'Authorization: Bearer <AGENT_API_TOKEN>',
+      supportedAgentClis: ['codex', 'claude-code', 'agy'],
+      projects:
+        'Sprints and tasks belong to a project. Pass "project" (key such as CAD, or id) in the body or query. It may be omitted while the workspace has a single project.',
+      endpoints: [
+        { method: 'GET', path: '/api/v1/projects', description: 'List projects' },
+        { method: 'POST', path: '/api/v1/projects', description: 'Create a project (key, name, description)' },
+        { method: 'GET', path: '/api/v1/tasks', description: 'List tasks (query: project, sprintId, status, agentCli, pipelineState, backlog=true)' },
+        { method: 'GET', path: '/api/v1/tasks/:idOrKey', description: 'Read a task by ID or issue key (e.g. CAD-106)' },
+        { method: 'POST', path: '/api/v1/tasks', description: 'Create a backlog or sprint task in a project' },
+        { method: 'PATCH', path: '/api/v1/tasks/:idOrKey', description: 'Update any task fields' },
+        { method: 'PATCH', path: '/api/v1/tasks/:idOrKey/status', description: 'Fast status update for CLI agents' },
+        { method: 'GET', path: '/api/v1/sprints', description: 'List sprints with live velocity counts (query: project)' },
+        { method: 'POST', path: '/api/v1/sprints', description: 'Create a new planned sprint in a project' },
+        { method: 'PATCH', path: '/api/v1/sprints/:id', description: 'Start or complete a sprint' },
+        { method: 'GET', path: '/api/v1/velocity', description: 'Real-time velocity & active sprint burndown of a project' },
+        { method: 'GET', path: '/api/v1/pipeline/queue', description: 'List tasks queued for local n8n execution (query: project, agentCli)' },
+        { method: 'POST', path: '/api/v1/pipeline/claim', description: 'Atomically claim next queued task & get CLI command (body: project, agentCli)' },
+        { method: 'POST', path: '/api/v1/webhooks/n8n', description: 'Push n8n/agent execution events (assign, progress, complete, failed, create_backlog)' },
+        { method: 'POST', path: '/mcp', description: 'MCP server (Streamable HTTP) exposing the same project, task, sprint and velocity operations as tools' },
+      ],
+    });
+  });
+
+  // ---- Shared Handlers for Mutations (used by both Workspace UI & External Agent API) ----
+  async function broadcastTask(type: 'task:created' | 'task:updated', task: Task) {
+    const velocity = await store.getVelocity(task.projectId);
+    broadcast({ type, payload: { projectId: task.projectId, task, velocity } });
+    return velocity;
+  }
+
+  // ---- Dashboard -> n8n dispatch trigger ----
+  // When a task assigned to an agent CLI moves into a dispatch status (default In Progress), gets
+  // assigned to an agent while already in one, or is explicitly queued, the dashboard queues it and
+  // POSTs it to the n8n Webhook trigger, which claims that task and runs the CLI on the agent worker.
+  const dispatchStatuses = new Set<TaskStatus>(
+    (process.env.N8N_DISPATCH_STATUSES ?? 'in_progress')
+      .split(',')
+      .map((s) => s.trim())
+      .filter((s): s is TaskStatus => VALID_STATUSES.has(s as TaskStatus) && s !== 'done')
+  );
+
+  function agentCliOf(task: Task): AgentCliKind | undefined {
+    const member = store.getMemberById(task.assigneeId);
+    return member?.kind === 'agent' ? member.cliKind : undefined;
+  }
+
+  function shouldDispatch(before: Task | null, after: Task, actor: Actor): boolean {
+    if (!process.env.N8N_DISPATCH_WEBHOOK_URL?.trim()) return false;
+    // The runner's own callbacks must never re-dispatch the task they report on.
+    if (actor.kind === 'n8n') return false;
+    if (!agentCliOf(after) || after.status === 'done') return false;
+    if (after.pipelineState === 'claimed' || after.pipelineState === 'running') return false;
+
+    const inDispatchStatus = dispatchStatuses.has(after.status);
+    if (!before) return inDispatchStatus || after.pipelineState === 'queued';
+    const statusChanged = before.status !== after.status;
+    const assigneeChanged = before.assigneeId !== after.assigneeId;
+    const queuedNow = before.pipelineState !== 'queued' && after.pipelineState === 'queued';
+    return ((statusChanged || assigneeChanged) && inDispatchStatus) || queuedNow;
+  }
+
+  /** Marks the task queued (awaited), then calls the n8n webhook in the background. */
+  async function dispatchToN8n(task: Task, actor: Actor): Promise<Task> {
+    const url = process.env.N8N_DISPATCH_WEBHOOK_URL!.trim();
+    const agentCli = agentCliOf(task)!;
+    const queued =
+      task.pipelineState === 'queued' ? task : (await store.updateTask(task.id, { pipelineState: 'queued' }, task)) ?? task;
+    if (queued !== task) await broadcastTask('task:updated', queued);
+
+    const project = await store.findProject(queued.projectId);
+    const body = JSON.stringify({
+      event: 'task.dispatch',
+      taskId: queued.id,
+      taskKey: queued.key,
+      projectId: queued.projectId,
+      projectKey: project?.key,
+      agentCli,
+      status: queued.status,
+      title: queued.title,
+      triggeredBy: actor.name,
+      triggeredAt: new Date().toISOString(),
+    });
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    const secret = process.env.N8N_WEBHOOK_SECRET?.trim();
+    if (secret) headers['X-Signature-256'] = 'sha256=' + crypto.createHmac('sha256', secret).update(body).digest('hex');
+    const agentName = store.getMemberByAgentCli(agentCli)?.name ?? agentCli;
+
+    void (async () => {
+      let error = '';
+      try {
+        const response = await fetch(url, { method: 'POST', headers, body, signal: AbortSignal.timeout(10_000) });
+        if (!response.ok) error = `n8n webhook answered HTTP ${response.status}`;
+      } catch (err) {
+        error = `n8n webhook unreachable: ${err instanceof Error ? err.message : String(err)}`;
+      }
+
+      if (error) {
+        console.error(`Dispatch ${queued.key} failed: ${error}`);
+        const current = await store.findTask(queued.id);
+        // Leave it alone if a runner (e.g. a retry) already picked it up meanwhile.
+        if (current && current.pipelineState === 'queued') {
+          const failed = await store.updateTask(
+            current.id,
+            {
+              pipelineState: 'failed',
+              lastAgentRun: {
+                agentCli,
+                startedAt: new Date().toISOString(),
+                finishedAt: new Date().toISOString(),
+                summary: error.slice(0, 500),
+                exitCode: 1,
+              },
+            },
+            current
+          );
+          if (failed) await broadcastTask('task:updated', failed);
+        }
+      }
+      await recordActivity({
+        projectId: queued.projectId,
+        actorName: actor.name,
+        actorKind: actor.kind,
+        agentCli,
+        action: error ? `Dispatch of ${queued.key} to n8n failed` : `Dispatched ${queued.key} to n8n (${agentName})`,
+        taskKey: queued.key,
+        taskId: queued.id,
+        details: error || `Webhook trigger sent; status ${queued.status}.`,
+      });
+    })().catch((err) => console.error('n8n dispatch error:', err));
+
+    return queued;
+  }
+
+  /** Validates that a sprint exists and belongs to the task's project. */
+  async function sprintInProject(sprintId: string, projectId: string): Promise<string> {
+    const sprint = await store.getSprint(sprintId);
+    if (!sprint) throw new HttpError(400, 'Target sprint does not exist.');
+    if (sprint.projectId !== projectId) throw new HttpError(400, 'Target sprint belongs to another project.');
+    return sprint.id;
+  }
+
+  async function handleCreateTask(req: Request, res: Response, actor: Actor) {
+    const title = sanitizeString(req.body?.title, 180);
+    if (!title) throw new HttpError(400, 'Task title is required (max 180 chars).');
+
+    // A sprint pins the project; otherwise the request must name one.
+    const sprintRef = sanitizeString(req.body?.sprintId, 64);
+    const sprint = sprintRef ? await store.getSprint(sprintRef) : null;
+    if (sprintRef && !sprint) throw new HttpError(400, 'Target sprint does not exist.');
+    const project = sprint
+      ? await resolveProject(req, { required: false, fallbackToOnly: false })
+      : await resolveProject(req);
+    if (sprint && project && project.id !== sprint.projectId) {
+      throw new HttpError(400, 'Target sprint belongs to another project.');
+    }
+    const projectId = sprint?.projectId ?? project!.id;
+
+    let assigneeId: string | null = null;
+    if (typeof req.body?.assigneeId === 'string' && req.body.assigneeId.trim()) {
+      const member = store.getMemberById(req.body.assigneeId.trim());
+      if (member) assigneeId = member.id;
+    } else if (VALID_AGENTS.has(req.body?.agentCli)) {
+      const agent = store.getMemberByAgentCli(req.body.agentCli);
+      if (agent) assigneeId = agent.id;
+    }
+
+    const task = await store.createTask(projectId, {
+      title,
+      description: sanitizeString(req.body?.description, 2000),
+      status: VALID_STATUSES.has(req.body?.status) ? req.body.status : 'todo',
+      priority: VALID_PRIORITIES.has(req.body?.priority) ? req.body.priority : 'medium',
+      type: VALID_TYPES.has(req.body?.type) ? req.body.type : 'task',
+      storyPoints: parseStoryPoints(req.body?.storyPoints) ?? 3,
+      sprintId: sprint?.id ?? null,
+      assigneeId,
+      labels: sanitizeLabels(req.body?.labels),
+      repoBranch: sanitizeString(req.body?.repoBranch, 100),
+      prUrl: sanitizeSafeUrl(req.body?.prUrl),
+      pipelineState: VALID_PIPELINE_STATES.has(req.body?.pipelineState) ? req.body.pipelineState : 'idle',
+    });
+
+    const velocity = await broadcastTask('task:created', task);
+    await recordActivity({
+      projectId,
+      actorName: actor.name,
+      actorKind: actor.kind,
+      agentCli: actor.agentCli,
+      action: `Created ${task.key}${task.sprintId ? '' : ' in Backlog'}`,
+      taskKey: task.key,
+      taskId: task.id,
+      details: `${task.title} (${task.storyPoints} pts)`,
+    });
+
+    const created = shouldDispatch(null, task, actor) ? await dispatchToN8n(task, actor) : task;
+    res.status(201).json({ task: created, velocity });
+  }
+
+  async function handleUpdateTask(req: Request, res: Response, idOrKey: string, actor: Actor) {
+    const existing = await store.findTask(idOrKey);
+    if (!existing) throw new HttpError(404, `Task '${idOrKey}' not found.`);
+
+    const patch: TaskPatch = {};
+    if (req.body?.title !== undefined) {
+      const title = sanitizeString(req.body.title, 180);
+      if (!title) throw new HttpError(400, 'Task title cannot be empty.');
+      patch.title = title;
+    }
+    if (req.body?.description !== undefined) {
+      patch.description = sanitizeString(req.body.description, 2000);
+    }
+    if (req.body?.status !== undefined) {
+      if (!VALID_STATUSES.has(req.body.status)) throw new HttpError(400, 'Invalid status value.');
+      patch.status = req.body.status;
+    }
+    if (req.body?.priority !== undefined) {
+      if (!VALID_PRIORITIES.has(req.body.priority)) throw new HttpError(400, 'Invalid priority value.');
+      patch.priority = req.body.priority;
+    }
+    if (req.body?.type !== undefined) {
+      if (!VALID_TYPES.has(req.body.type)) throw new HttpError(400, 'Invalid task type.');
+      patch.type = req.body.type;
+    }
+    if (req.body?.storyPoints !== undefined) {
+      const pts = parseStoryPoints(req.body.storyPoints);
+      if (pts === undefined) throw new HttpError(400, 'Story points must be a number between 0 and 40.');
+      patch.storyPoints = pts;
+    }
+    if (req.body?.sprintId !== undefined) {
+      if (req.body.sprintId === null || req.body.sprintId === '') {
+        patch.sprintId = null;
+      } else if (typeof req.body.sprintId === 'string') {
+        patch.sprintId = await sprintInProject(req.body.sprintId, existing.projectId);
+      }
+    }
+    if (req.body?.assigneeId !== undefined) {
+      if (req.body.assigneeId === null || req.body.assigneeId === '') {
+        patch.assigneeId = null;
+      } else if (typeof req.body.assigneeId === 'string') {
+        const member = store.getMemberById(req.body.assigneeId);
+        if (!member) throw new HttpError(400, 'Target assignee does not exist.');
+        patch.assigneeId = member.id;
+      }
+    } else if (VALID_AGENTS.has(req.body?.agentCli)) {
+      const agent = store.getMemberByAgentCli(req.body.agentCli);
+      if (agent) patch.assigneeId = agent.id;
+    }
+    if (req.body?.labels !== undefined) patch.labels = sanitizeLabels(req.body.labels);
+    if (req.body?.repoBranch !== undefined) patch.repoBranch = sanitizeString(req.body.repoBranch, 100);
+    if (req.body?.prUrl !== undefined) patch.prUrl = sanitizeSafeUrl(req.body.prUrl);
+    if (req.body?.pipelineState !== undefined) {
+      if (!VALID_PIPELINE_STATES.has(req.body.pipelineState)) throw new HttpError(400, 'Invalid pipelineState.');
+      patch.pipelineState = req.body.pipelineState;
+    }
+
+    const summary = sanitizeString(req.body?.summary, 500);
+    if (actor.agentCli && (summary || patch.status)) {
+      patch.lastAgentRun = {
+        agentCli: actor.agentCli,
+        startedAt: existing.lastAgentRun?.startedAt ?? new Date().toISOString(),
+        finishedAt: patch.status === 'done' || patch.status === 'in_review' ? new Date().toISOString() : undefined,
+        summary: summary || existing.lastAgentRun?.summary,
+        exitCode: typeof req.body?.exitCode === 'number' ? req.body.exitCode : existing.lastAgentRun?.exitCode,
+        workflowRunId: sanitizeString(req.body?.workflowRunId, 60) || existing.lastAgentRun?.workflowRunId,
+      };
+    }
+
+    const updated = await store.updateTask(existing.id, patch, existing);
+    if (!updated) throw new HttpError(404, 'Task not found.');
+
+    const velocity = await broadcastTask('task:updated', updated);
+
+    if (existing.status !== updated.status || existing.pipelineState !== updated.pipelineState || summary) {
+      const statusLabels: Record<TaskStatus, string> = {
+        todo: 'To Do',
+        in_progress: 'In Progress',
+        in_review: 'In Review',
+        done: 'Done',
+      };
+      let action = `Updated ${updated.key}`;
+      if (existing.status !== updated.status) {
+        action =
+          updated.status === 'done'
+            ? `Completed ${updated.key} (+${updated.storyPoints} pts)`
+            : `Moved ${updated.key} to ${statusLabels[updated.status]}`;
+      } else if (existing.pipelineState !== updated.pipelineState && updated.pipelineState === 'queued') {
+        action = `Queued ${updated.key} for n8n pipeline`;
+      }
+      await recordActivity({
+        projectId: updated.projectId,
+        actorName: actor.name,
+        actorKind: actor.kind,
+        agentCli: actor.agentCli,
+        action,
+        taskKey: updated.key,
+        taskId: updated.id,
+        details: summary || updated.title,
+      });
+    }
+
+    const result = shouldDispatch(existing, updated, actor) ? await dispatchToN8n(updated, actor) : updated;
+    res.json({ task: result, velocity });
+  }
+
+  async function handleDeleteTask(req: Request, res: Response, actor: Actor) {
+    const existing = await store.findTask(req.params.idOrKey);
+    const deleted = existing ? await store.deleteTask(existing.id) : null;
+    if (!deleted) throw new HttpError(404, 'Task not found.');
+
+    const velocity = await store.getVelocity(deleted.projectId);
+    broadcast({ type: 'task:deleted', payload: { projectId: deleted.projectId, taskId: deleted.id, velocity } });
+    await recordActivity({
+      projectId: deleted.projectId,
+      actorName: actor.name,
+      actorKind: actor.kind,
+      agentCli: actor.agentCli,
+      action: `Deleted ${deleted.key}`,
+      taskKey: deleted.key,
+      details: deleted.title,
+    });
+    res.json({ ok: true, deletedId: deleted.id, velocity });
+  }
+
+  async function handleCreateSprint(req: Request, res: Response, actor: Actor) {
+    const name = sanitizeString(req.body?.name, 80);
+    if (!name) throw new HttpError(400, 'Sprint name is required.');
+    const project = (await resolveProject(req))!;
+
+    const today = new Date().toISOString().slice(0, 10);
+    const twoWeeks = new Date(Date.now() + 14 * 86400_000).toISOString().slice(0, 10);
+    const startDate = sanitizeDate(req.body?.startDate) || today;
+    const endDate = sanitizeDate(req.body?.endDate) || twoWeeks;
+    if (endDate < startDate) throw new HttpError(400, 'Sprint end date must not be before its start date.');
+
+    const sprint = await store.createSprint(project.id, {
+      name,
+      goal: sanitizeString(req.body?.goal, 240),
+      startDate,
+      endDate,
+    });
+    const velocity = await store.getVelocity(project.id);
+    broadcast({ type: 'sprint:created', payload: { projectId: project.id, sprint, velocity } });
+
+    await recordActivity({
+      projectId: project.id,
+      actorName: actor.name,
+      actorKind: actor.kind,
+      action: `Created ${sprint.name}`,
+      details: sprint.goal || `${sprint.startDate} to ${sprint.endDate}`,
+    });
+
+    res.status(201).json({ sprint, velocity });
+  }
+
+  async function handleUpdateSprint(req: Request, res: Response, sprintId: string, actor: Actor) {
+    const patch: SprintPatch = {};
+    if (req.body?.name !== undefined) {
+      const name = sanitizeString(req.body.name, 80);
+      if (name) patch.name = name;
+    }
+    if (req.body?.goal !== undefined) patch.goal = sanitizeString(req.body.goal, 240);
+    if (req.body?.status !== undefined) {
+      if (!VALID_SPRINT_STATUSES.has(req.body.status)) throw new HttpError(400, 'Invalid sprint status.');
+      patch.status = req.body.status;
+    }
+    for (const field of ['startDate', 'endDate'] as const) {
+      if (req.body?.[field] === undefined) continue;
+      const date = sanitizeDate(req.body[field]);
+      if (!date) throw new HttpError(400, `${field} must be a YYYY-MM-DD date.`);
+      patch[field] = date;
+    }
+
+    const result = await store.updateSprint(sprintId, patch);
+    if (!result) throw new HttpError(404, 'Sprint not found.');
+
+    const projectId = result.sprint.projectId;
+    const [sprints, tasks, velocity] = await Promise.all([
+      store.listSprints(projectId),
+      store.listTasks(projectId),
+      store.getVelocity(projectId),
+    ]);
+    broadcast({ type: 'sprint:updated', payload: { projectId, sprint: result.sprint, sprints, tasks, velocity } });
+
+    if (patch.status) {
+      const verb = patch.status === 'active' ? 'Started' : patch.status === 'completed' ? 'Completed' : 'Updated';
+      await recordActivity({
+        projectId,
+        actorName: actor.name,
+        actorKind: actor.kind,
+        action: `${verb} ${result.sprint.name}`,
+        details:
+          patch.status === 'completed'
+            ? `Delivered ${result.sprint.completedPoints}/${result.sprint.committedPoints} pts (${result.rolledTasks.length} incomplete moved to Backlog).`
+            : result.sprint.goal,
+      });
+    }
+
+    res.json({ sprint: result.sprint, velocity });
+  }
+
+  async function handleCreateProject(req: Request, res: Response, actor: Actor) {
+    const key = sanitizeString(req.body?.key, 10).toUpperCase();
+    if (!PROJECT_KEY_PATTERN.test(key)) {
+      throw new HttpError(400, 'Project key must be 2-10 letters or digits and start with a letter (e.g. CAD).');
+    }
+    const name = sanitizeString(req.body?.name, 80);
+    if (!name) throw new HttpError(400, 'Project name is required.');
+
+    const project = await store.createProject({ key, name, description: sanitizeString(req.body?.description, 500) });
+    const velocity = await store.getVelocity(project.id);
+    broadcast({ type: 'project:created', payload: { projectId: project.id, project, velocity } });
+    await recordActivity({
+      projectId: project.id,
+      actorName: actor.name,
+      actorKind: actor.kind,
+      action: `Created project ${project.key}`,
+      details: project.name,
+    });
+    res.status(201).json({ project });
+  }
+
+  async function handleN8nWebhookEvent(req: Request, res: Response) {
+    const event = sanitizeString(req.body?.event, 40);
+    const agentCli: AgentCliKind = VALID_AGENTS.has(req.body?.agentCli) ? req.body.agentCli : 'claude-code';
+    const agentMember = store.getMemberByAgentCli(agentCli);
+    const agentDisplay = agentMember?.name ?? agentCli;
+
+    if (event === 'create_backlog') {
+      await handleCreateTask(req, res, { name: `n8n (${agentDisplay})`, kind: 'n8n', agentCli });
+      return;
+    }
+
+    const taskKeyOrId = sanitizeString(req.body?.taskKey || req.body?.taskId, 40);
+    if (!taskKeyOrId) throw new HttpError(400, 'taskKey or taskId is required for this event.');
+
+    const existing = await store.findTask(taskKeyOrId);
+    if (!existing) throw new HttpError(404, `Task '${taskKeyOrId}' not found.`);
+
+    const summary = sanitizeString(req.body?.summary, 600);
+    const prUrl = sanitizeSafeUrl(req.body?.prUrl);
+    const repoBranch = sanitizeString(req.body?.repoBranch, 100);
+    const workflowRunId = sanitizeString(req.body?.workflowRunId, 60) || `n8n-${crypto.randomUUID().slice(0, 6)}`;
+
+    let status: TaskStatus = existing.status;
+    let pipelineState: PipelineState = existing.pipelineState;
+    let action = `Pipeline event on ${existing.key}`;
+
+    if (event === 'assign') {
+      status = req.body?.startImmediately ? 'in_progress' : existing.status;
+      pipelineState = req.body?.startImmediately ? 'running' : 'queued';
+      action = `Assigned ${existing.key} to ${agentDisplay} via n8n`;
+    } else if (event === 'progress') {
+      status = 'in_progress';
+      pipelineState = 'running';
+      action = `${agentDisplay} updated progress on ${existing.key}`;
+    } else if (event === 'complete') {
+      status = VALID_STATUSES.has(req.body?.status) ? req.body.status : 'in_review';
+      pipelineState = 'completed';
+      action =
+        status === 'done'
+          ? `${agentDisplay} completed ${existing.key} (+${existing.storyPoints} pts)`
+          : `${agentDisplay} finished ${existing.key} -> In Review`;
+    } else if (event === 'failed') {
+      pipelineState = 'failed';
+      action = `${agentDisplay} run failed on ${existing.key}`;
+    } else {
+      throw new HttpError(400, 'Unsupported n8n event. Use: assign, progress, complete, failed, or create_backlog.');
+    }
+
+    const updated = await store.updateTask(
+      existing.id,
+      {
+        status,
+        pipelineState,
+        assigneeId: agentMember?.id ?? existing.assigneeId,
+        ...(prUrl ? { prUrl } : {}),
+        ...(repoBranch ? { repoBranch } : {}),
+        lastAgentRun: {
+          agentCli,
+          startedAt: existing.lastAgentRun?.startedAt ?? new Date().toISOString(),
+          finishedAt: event === 'complete' || event === 'failed' ? new Date().toISOString() : undefined,
+          summary: summary || `${event} reported by local n8n pipeline`,
+          exitCode: typeof req.body?.exitCode === 'number' ? req.body.exitCode : event === 'failed' ? 1 : 0,
+          workflowRunId,
+        },
+      },
+      existing
+    );
+
+    const velocity = updated ? await broadcastTask('task:updated', updated) : await store.getVelocity(existing.projectId);
+    const activity = await recordActivity({
+      projectId: existing.projectId,
+      actorName: 'n8n Local Runner',
+      actorKind: 'n8n',
+      agentCli,
+      action,
+      taskKey: existing.key,
+      taskId: existing.id,
+      details: summary || `Workflow run ${workflowRunId}`,
+    });
+
+    res.json({ ok: true, task: updated, velocity, activity });
+  }
+
+  const agentActor = (req: Request, fallback: string): Actor => {
+    const agentCli = VALID_AGENTS.has(req.body?.agentCli) ? (req.body.agentCli as AgentCliKind) : undefined;
+    const name = agentCli ? store.getMemberByAgentCli(agentCli)?.name ?? agentCli : fallback;
+    return { name, kind: 'agent', agentCli };
+  };
+
+  // =========================================================================
+  // 1. WORKSPACE UI ROUTES (/api/workspace/*)
+  // =========================================================================
+  app.get('/api/workspace/state', requireWorkspaceAccess, route(async (_req, res) => {
+    res.json(await store.getWorkspaceState());
+  }));
+
+  app.post('/api/workspace/projects', requireWorkspaceAccess, route((req, res) => handleCreateProject(req, res, WORKSPACE_USER)));
+
+  app.patch('/api/workspace/projects/:id', requireWorkspaceAccess, route(async (req, res) => {
+    const patch: { name?: string; description?: string } = {};
+    if (req.body?.name !== undefined) {
+      const name = sanitizeString(req.body.name, 80);
+      if (!name) throw new HttpError(400, 'Project name cannot be empty.');
+      patch.name = name;
+    }
+    if (req.body?.description !== undefined) patch.description = sanitizeString(req.body.description, 500);
+
+    const project = await store.updateProject(req.params.id, patch);
+    if (!project) throw new HttpError(404, 'Project not found.');
+    broadcast({ type: 'project:updated', payload: { project } });
+    res.json({ project });
+  }));
+
+  app.delete('/api/workspace/projects/:id', requireWorkspaceAccess, route(async (req, res) => {
+    const project = await store.deleteProject(req.params.id);
+    if (!project) throw new HttpError(404, 'Project not found.');
+    broadcast({ type: 'project:deleted', payload: { projectId: project.id } });
+    await recordActivity({
+      projectId: null,
+      actorName: WORKSPACE_USER.name,
+      actorKind: WORKSPACE_USER.kind,
+      action: `Deleted project ${project.key}`,
+      details: `${project.name}, with its sprints and tasks`,
+    });
+    res.json({ ok: true, deletedId: project.id });
+  }));
+
+  app.post('/api/workspace/tasks', requireWorkspaceAccess, route((req, res) => handleCreateTask(req, res, WORKSPACE_USER)));
+
+  app.patch('/api/workspace/tasks/:idOrKey', requireWorkspaceAccess, route((req, res) =>
+    handleUpdateTask(req, res, req.params.idOrKey, WORKSPACE_USER)
+  ));
+
+  app.delete('/api/workspace/tasks/:idOrKey', requireWorkspaceAccess, route((req, res) => handleDeleteTask(req, res, WORKSPACE_USER)));
+
+  app.post('/api/workspace/sprints', requireWorkspaceAccess, route((req, res) => handleCreateSprint(req, res, WORKSPACE_USER)));
+
+  app.patch('/api/workspace/sprints/:id', requireWorkspaceAccess, route((req, res) =>
+    handleUpdateSprint(req, res, req.params.id, WORKSPACE_USER)
+  ));
+
+  app.get('/api/workspace/tokens', requireWorkspaceAccess, route(async (_req, res) => {
+    res.json({
+      tokens: await store.getPublicTokens(),
+      envTokenConfigured: Boolean(process.env.AGENT_API_TOKEN?.trim()),
+    });
+  }));
+
+  app.post('/api/workspace/tokens', requireWorkspaceAccess, route(async (req, res) => {
+    const name = sanitizeString(req.body?.name, 60);
+    if (!name) throw new HttpError(400, 'Token name is required.');
+    const rawAgent = req.body?.agentCli;
+    const agentCli: TokenScope = rawAgent === 'n8n' || rawAgent === 'all' || VALID_AGENTS.has(rawAgent) ? rawAgent : 'all';
+
+    const { record, plainToken } = await store.createApiToken(name, agentCli);
+    broadcast({ type: 'tokens:updated', payload: await store.getPublicTokens() });
+    await recordActivity({
+      projectId: null,
+      actorName: WORKSPACE_USER.name,
+      actorKind: WORKSPACE_USER.kind,
+      action: `Generated API token "${record.name}"`,
+      details: `Scope: ${record.agentCli} (${record.prefix})`,
+    });
+
+    res.status(201).json({ token: record, plainToken });
+  }));
+
+  app.delete('/api/workspace/tokens/:id', requireWorkspaceAccess, route(async (req, res) => {
+    if (!(await store.revokeApiToken(req.params.id))) throw new HttpError(404, 'Token not found.');
+    broadcast({ type: 'tokens:updated', payload: await store.getPublicTokens() });
+    res.json({ ok: true });
+  }));
+
+  app.get('/api/workspace/n8n-workflow', requireWorkspaceAccess, route(async (req, res) => {
+    const project = await resolveProject(req, { required: false, fallbackToOnly: false });
+    res.json(buildN8nWorkflowJson(getBaseUrl(req), { projectKey: project?.key }));
+  }));
+
+  // Live pipeline webhook tester invoked from UI -> executes real server pipeline handler & WebSocket broadcast
+  app.post('/api/workspace/test-n8n-event', requireWorkspaceAccess, route(handleN8nWebhookEvent));
+
+  // =========================================================================
+  // 2. EXTERNAL AGENT CLI & LOCAL n8n REST API (/api/v1/*)
+  // =========================================================================
+  app.get('/api/v1/projects', requireExternalAgentAuth, route(async (_req, res) => {
+    res.json({ projects: await store.listProjects() });
+  }));
+
+  app.post('/api/v1/projects', requireExternalAgentAuth, route((req, res) =>
+    handleCreateProject(req, res, agentActor(req, 'External Agent API'))
+  ));
+
+  app.get('/api/v1/tasks', requireExternalAgentAuth, route(async (req, res) => {
+    const project = await resolveProject(req, { required: false, fallbackToOnly: false });
+    let tasks = await store.listTasks(project?.id);
+    const { sprintId, status, agentCli, pipelineState, backlog } = req.query;
+
+    if (backlog === 'true') {
+      tasks = tasks.filter((t) => t.sprintId === null);
+    } else if (typeof sprintId === 'string' && sprintId.trim()) {
+      tasks = tasks.filter((t) => t.sprintId === sprintId.trim());
+    }
+    if (typeof status === 'string' && VALID_STATUSES.has(status as TaskStatus)) {
+      tasks = tasks.filter((t) => t.status === status);
+    }
+    if (typeof pipelineState === 'string' && VALID_PIPELINE_STATES.has(pipelineState as PipelineState)) {
+      tasks = tasks.filter((t) => t.pipelineState === pipelineState);
+    }
+    if (typeof agentCli === 'string' && VALID_AGENTS.has(agentCli as AgentCliKind)) {
+      const agent = store.getMemberByAgentCli(agentCli as AgentCliKind);
+      if (agent) tasks = tasks.filter((t) => t.assigneeId === agent.id);
+    }
+
+    res.json({ count: tasks.length, tasks });
+  }));
+
+  app.get('/api/v1/tasks/:idOrKey', requireExternalAgentAuth, route(async (req, res) => {
+    const task = await store.findTask(req.params.idOrKey);
+    if (!task) throw new HttpError(404, `Task '${req.params.idOrKey}' not found.`);
+    res.json({ task });
+  }));
+
+  app.post('/api/v1/tasks', requireExternalAgentAuth, route((req, res) =>
+    handleCreateTask(req, res, agentActor(req, 'External Agent API'))
+  ));
+
+  app.patch('/api/v1/tasks/:idOrKey', requireExternalAgentAuth, route((req, res) =>
+    handleUpdateTask(req, res, req.params.idOrKey, agentActor(req, 'External Agent API'))
+  ));
+
+  app.patch('/api/v1/tasks/:idOrKey/status', requireExternalAgentAuth, route((req, res) =>
+    handleUpdateTask(req, res, req.params.idOrKey, agentActor(req, 'Agent CLI'))
+  ));
+
+  app.delete('/api/v1/tasks/:idOrKey', requireExternalAgentAuth, route((req, res) =>
+    handleDeleteTask(req, res, agentActor(req, 'External Agent API'))
+  ));
+
+  app.get('/api/v1/sprints', requireExternalAgentAuth, route(async (req, res) => {
+    const project = await resolveProject(req, { required: false, fallbackToOnly: false });
+    res.json({ sprints: await store.listSprints(project?.id) });
+  }));
+
+  app.post('/api/v1/sprints', requireExternalAgentAuth, route((req, res) =>
+    handleCreateSprint(req, res, { name: 'External Agent API', kind: 'agent' })
+  ));
+
+  app.patch('/api/v1/sprints/:id', requireExternalAgentAuth, route((req, res) =>
+    handleUpdateSprint(req, res, req.params.id, { name: 'External Agent API', kind: 'agent' })
+  ));
+
+  app.get('/api/v1/velocity', requireExternalAgentAuth, route(async (req, res) => {
+    const project = (await resolveProject(req))!;
+    res.json({ projectId: project.id, projectKey: project.key, ...(await store.getVelocity(project.id)) });
+  }));
+
+  app.get('/api/v1/pipeline/queue', requireExternalAgentAuth, route(async (req, res) => {
+    const agentFilter =
+      typeof req.query.agentCli === 'string' && VALID_AGENTS.has(req.query.agentCli as AgentCliKind)
+        ? (req.query.agentCli as AgentCliKind)
+        : undefined;
+    const project = await resolveProject(req, { required: false, fallbackToOnly: false });
+
+    const tasks = (await store.listTasks(project?.id))
+      .filter((task) => {
+        if (task.pipelineState !== 'queued' || task.status === 'done') return false;
+        if (!agentFilter) return true;
+        return store.getMemberById(task.assigneeId)?.cliKind === agentFilter;
+      })
+      .reverse(); // oldest first, the order /pipeline/claim hands them out
+
+    res.json({ count: tasks.length, queue: tasks });
+  }));
+
+  app.post('/api/v1/pipeline/claim', requireExternalAgentAuth, route(async (req, res) => {
+    const agentCli = VALID_AGENTS.has(req.body?.agentCli) ? (req.body.agentCli as AgentCliKind) : undefined;
+    const taskRef = typeof req.body?.taskId === 'string' ? req.body.taskId.trim() : undefined;
+    const workflowRunId = sanitizeString(req.body?.workflowRunId, 60) || undefined;
+    const project = await resolveProject(req, { required: false, fallbackToOnly: false });
+
+    const claimed = await store.claimNextQueuedTask({ projectId: project?.id, agentCli, taskRef, workflowRunId });
+    if (!claimed) {
+      res.json({ claimed: false, task: null });
+      return;
+    }
+
+    const baseUrl = getBaseUrl(req);
+    await broadcastTask('task:updated', claimed.task);
+    await recordActivity({
+      projectId: claimed.task.projectId,
+      actorName: sanitizeString(req.body?.workerName, 60) || 'n8n Local Runner',
+      actorKind: 'n8n',
+      agentCli: claimed.agentCli,
+      action: `Claimed ${claimed.task.key} for ${claimed.agentCli}`,
+      taskKey: claimed.task.key,
+      taskId: claimed.task.id,
+      details: `Moved to In Progress; ready for ${claimed.agentCli} CLI execution.`,
+    });
+
+    res.json({
+      claimed: true,
+      agentCli: claimed.agentCli,
+      task: claimed.task,
+      prompt: buildAgentPrompt(claimed.task),
+      cliCommand: buildCliCommand(claimed.agentCli, claimed.task, baseUrl),
+    });
+  }));
+
+  app.post('/api/v1/webhooks/n8n', requireExternalAgentAuth, route(handleN8nWebhookEvent));
+
+  // =========================================================================
+  // 3. MCP SERVER (/mcp, stateless Streamable HTTP, same Agent API Token as /api/v1)
+  // =========================================================================
+  app.post('/mcp', requireExternalAgentAuth, route(async (req, res) => {
+    const authHeader = req.header('authorization') || '';
+    const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : (req.header('x-agent-token') || '').trim();
+    const server = createCadenceMcpServer({
+      apiOrigin: `http://127.0.0.1:${PORT}`,
+      token,
+      getMembers: () => store.getMembers(),
+    });
+    const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
+    res.on('close', () => {
+      void transport.close();
+      void server.close();
+    });
+    await server.connect(transport);
+    await transport.handleRequest(req, res, req.body);
+  }));
+
+  // Stateless: no server-initiated stream (GET) and no session to end (DELETE).
+  app.all('/mcp', (_req, res) => {
+    res.status(405).set('Allow', 'POST').json({
+      jsonrpc: '2.0',
+      error: { code: -32000, message: 'Method not allowed. Use POST.' },
+      id: null,
+    });
+  });
+
+  // ---- API error handler: HttpError/StoreError keep their status; anything else is a 500 ----
+  app.use('/api', (err: unknown, _req: Request, res: Response, next: NextFunction) => {
+    if (res.headersSent) {
+      next(err);
+      return;
+    }
+    if (err instanceof HttpError || err instanceof StoreError) {
+      if (err.status >= 500) console.error(err);
+      res.status(err.status).json({ error: err.message });
+      return;
+    }
+    console.error('Unhandled API error:', err);
+    res.status(500).json({ error: 'Internal server error.' });
+  });
+
+  // ---- Vite Middleware (dev) or Static Dist (prod) ----
+  if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(process.cwd(), 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  httpServer.listen(PORT, '0.0.0.0', () => {
+    console.log(`Cadence server listening on http://0.0.0.0:${PORT}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Fatal error starting Cadence server:', err);
+  process.exit(1);
+});

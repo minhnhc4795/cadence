@@ -1,0 +1,161 @@
+import { useState } from 'react';
+import { X } from 'lucide-react';
+import type { Project } from '../shared/types.ts';
+
+interface ProjectModalProps {
+  /** The project to edit; omit to create one. */
+  project?: Project | null;
+  existingKeys: string[];
+  onClose: () => void;
+  onSubmit: (payload: { key: string; name: string; description: string }) => Promise<void>;
+}
+
+const KEY_PATTERN = /^[A-Z][A-Z0-9]{1,9}$/;
+
+/** First letters of the words in a name, e.g. "Mobile Checkout App" -> "MCA". */
+function suggestKey(name: string): string {
+  const words = name.toUpperCase().match(/[A-Z0-9]+/g) ?? [];
+  const key = words.length > 1 ? words.map((w) => w[0]).join('') : (words[0] ?? '').slice(0, 4);
+  return key.replace(/^[0-9]+/, '').slice(0, 10);
+}
+
+export function ProjectModal({ project, existingKeys, onClose, onSubmit }: ProjectModalProps) {
+  const editing = Boolean(project);
+  const [name, setName] = useState(project?.name ?? '');
+  const [key, setKey] = useState(project?.key ?? '');
+  const [keyTouched, setKeyTouched] = useState(editing);
+  const [description, setDescription] = useState(project?.description ?? '');
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const effectiveKey = keyTouched ? key : suggestKey(name);
+  const keyTaken = !editing && existingKeys.includes(effectiveKey);
+  const keyValid = KEY_PATTERN.test(effectiveKey);
+
+  async function handleSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!name.trim() || !keyValid || keyTaken) return;
+    setSubmitting(true);
+    setError(null);
+    try {
+      await onSubmit({ key: effectiveKey, name: name.trim(), description: description.trim() });
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not save the project.');
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  const inputClass =
+    'mt-1 w-full rounded-md border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-500 focus:outline-none disabled:opacity-60 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100';
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/45 p-4 backdrop-blur-[1px]"
+      onClick={onClose}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={editing ? 'Edit project' : 'Create project'}
+        onClick={(e) => e.stopPropagation()}
+        className="w-full max-w-md rounded-lg border border-slate-200 bg-white shadow-xl dark:border-slate-800 dark:bg-slate-900"
+      >
+        <div className="flex items-center justify-between border-b border-slate-200 px-6 py-4 dark:border-slate-800">
+          <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+            {editing ? 'Edit Project' : 'Create Project'}
+          </h2>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close modal"
+            className="inline-flex h-8 w-8 items-center justify-center rounded-md text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800"
+          >
+            <X className="h-4 w-4" aria-hidden="true" />
+          </button>
+        </div>
+
+        <form onSubmit={handleSubmit} className="space-y-4 px-6 py-5">
+          <div>
+            <label htmlFor="project-name" className="block text-xs font-medium text-slate-600 dark:text-slate-400">
+              Project Name
+            </label>
+            <input
+              id="project-name"
+              type="text"
+              required
+              autoFocus
+              maxLength={80}
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              placeholder="e.g. Mobile Checkout"
+              className={inputClass}
+            />
+          </div>
+
+          <div>
+            <label htmlFor="project-key" className="block text-xs font-medium text-slate-600 dark:text-slate-400">
+              Issue Key Prefix
+            </label>
+            <input
+              id="project-key"
+              type="text"
+              required
+              disabled={editing}
+              maxLength={10}
+              value={effectiveKey}
+              onChange={(e) => {
+                setKeyTouched(true);
+                setKey(e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, ''));
+              }}
+              placeholder="MC"
+              className={`${inputClass} font-mono uppercase`}
+            />
+            <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+              {editing
+                ? 'The key is fixed: issue keys and agent scripts refer to it.'
+                : keyTaken
+                  ? `${effectiveKey} is already used by another project.`
+                  : `Issues are numbered ${effectiveKey || 'KEY'}-1, ${effectiveKey || 'KEY'}-2, … (2–10 letters or digits, starting with a letter).`}
+            </p>
+          </div>
+
+          <div>
+            <label htmlFor="project-description" className="block text-xs font-medium text-slate-600 dark:text-slate-400">
+              Description
+            </label>
+            <textarea
+              id="project-description"
+              rows={3}
+              maxLength={500}
+              value={description}
+              onChange={(e) => setDescription(e.target.value)}
+              placeholder="What this project delivers"
+              className={inputClass}
+            />
+          </div>
+
+          {error && <p className="text-xs text-red-600 dark:text-red-400">{error}</p>}
+
+          <div className="flex justify-end gap-2 border-t border-slate-200 pt-4 dark:border-slate-800">
+            <button
+              type="button"
+              onClick={onClose}
+              className="rounded-md px-4 py-2 text-xs font-medium text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={submitting || !name.trim() || !keyValid || keyTaken}
+              className="rounded-md bg-blue-600 px-4 py-2 text-xs font-medium text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {submitting ? 'Saving…' : editing ? 'Save Changes' : 'Create Project'}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+}

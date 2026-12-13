@@ -1,0 +1,466 @@
+import { useEffect, useState } from 'react';
+import { Check, Copy, ExternalLink, Play, Trash2, X } from 'lucide-react';
+import { buildCliCommand } from '../shared/agentCommands.ts';
+import type {
+  AgentCliKind,
+  PipelineState,
+  Sprint,
+  Task,
+  TaskPriority,
+  TaskStatus,
+  TaskType,
+  TeamMember,
+} from '../shared/types.ts';
+
+interface TaskDrawerProps {
+  task: Task | null;
+  sprints: Sprint[];
+  members: TeamMember[];
+  onClose: () => void;
+  onSave: (
+    taskId: string,
+    patch: Partial<{
+      title: string;
+      description: string;
+      status: TaskStatus;
+      priority: TaskPriority;
+      type: TaskType;
+      storyPoints: number;
+      sprintId: string | null;
+      assigneeId: string | null;
+      repoBranch: string;
+      prUrl: string;
+      pipelineState: PipelineState;
+    }>
+  ) => Promise<void>;
+  onDelete: (taskId: string) => Promise<void>;
+}
+
+export function TaskDrawer({
+  task,
+  sprints,
+  members,
+  onClose,
+  onSave,
+  onDelete,
+}: TaskDrawerProps) {
+  const [title, setTitle] = useState('');
+  const [description, setDescription] = useState('');
+  const [status, setStatus] = useState<TaskStatus>('todo');
+  const [priority, setPriority] = useState<TaskPriority>('medium');
+  const [type, setType] = useState<TaskType>('task');
+  const [storyPoints, setStoryPoints] = useState(3);
+  const [sprintId, setSprintId] = useState<string>('');
+  const [assigneeId, setAssigneeId] = useState<string>('');
+  const [repoBranch, setRepoBranch] = useState('');
+  const [prUrl, setPrUrl] = useState('');
+  const [pipelineState, setPipelineState] = useState<PipelineState>('idle');
+
+  const [selectedCli, setSelectedCli] = useState<AgentCliKind>('claude-code');
+  const [copiedCmd, setCopiedCmd] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    if (!task) return;
+    setTitle(task.title);
+    setDescription(task.description);
+    setStatus(task.status);
+    setPriority(task.priority);
+    setType(task.type);
+    setStoryPoints(task.storyPoints);
+    setSprintId(task.sprintId ?? '');
+    setAssigneeId(task.assigneeId ?? '');
+    setRepoBranch(task.repoBranch);
+    setPrUrl(task.prUrl);
+    setPipelineState(task.pipelineState);
+    setConfirmDelete(false);
+
+    const assigned = members.find((m) => m.id === task.assigneeId);
+    if (assigned?.cliKind) {
+      setSelectedCli(assigned.cliKind);
+    }
+  }, [task, members]);
+
+  if (!task) return null;
+
+  const origin = typeof window !== 'undefined' ? window.location.origin : 'https://cadence.local';
+  const generatedCmd = buildCliCommand(selectedCli, { ...task, title, description, repoBranch }, origin);
+
+  async function handleSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!task || !title.trim()) return;
+    setSaving(true);
+    try {
+      await onSave(task.id, {
+        title: title.trim(),
+        description: description.trim(),
+        status,
+        priority,
+        type,
+        storyPoints,
+        sprintId: sprintId || null,
+        assigneeId: assigneeId || null,
+        repoBranch: repoBranch.trim(),
+        prUrl: prUrl.trim(),
+        pipelineState,
+      });
+      onClose();
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function handleQuickQueue() {
+    if (!task) return;
+    const agentMember = members.find((m) => m.cliKind === selectedCli);
+    setSaving(true);
+    try {
+      await onSave(task.id, {
+        assigneeId: agentMember?.id ?? (assigneeId || null),
+        pipelineState: 'queued',
+      });
+      setPipelineState('queued');
+      if (agentMember) setAssigneeId(agentMember.id);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex justify-end bg-slate-950/40 backdrop-blur-[1px]"
+      onClick={onClose}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={`Issue ${task.key}`}
+        onClick={(e) => e.stopPropagation()}
+        className="flex h-full w-full max-w-xl flex-col border-l border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900"
+      >
+        {/* Drawer Header */}
+        <div className="flex items-center justify-between border-b border-slate-200 px-6 py-4 dark:border-slate-800">
+          <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+            <span className="font-mono font-semibold text-slate-900 dark:text-slate-100">
+              {task.key}
+            </span>
+            <span aria-hidden="true">·</span>
+            <span className="capitalize">{type}</span>
+            <span aria-hidden="true">·</span>
+            <span className="font-mono tabular-nums">
+              Updated {new Date(task.updatedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close issue drawer"
+            className="inline-flex h-8 w-8 items-center justify-center rounded-md text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+          >
+            <X className="h-4 w-4" aria-hidden="true" />
+          </button>
+        </div>
+
+        {/* Form Body */}
+        <form onSubmit={handleSubmit} className="flex-1 space-y-5 overflow-y-auto px-6 py-5">
+          <div>
+            <label className="block text-xs font-medium text-slate-600 dark:text-slate-400">
+              Summary
+            </label>
+            <input
+              type="text"
+              required
+              value={title}
+              onChange={(e) => setTitle(e.target.value)}
+              className="mt-1 w-full rounded-md border border-slate-200 bg-white px-3 py-2 text-sm font-medium text-slate-900 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+            />
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-slate-600 dark:text-slate-400">
+              Description &amp; Acceptance Criteria
+            </label>
+            <textarea
+              rows={3}
+              value={description}
+              onChange={(e) => setDescription(e.target.value)}
+              className="mt-1 w-full rounded-md border border-slate-200 bg-white px-3 py-2 text-sm text-slate-800 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200"
+            />
+          </div>
+
+          <div className="grid grid-cols-2 gap-4 sm:grid-cols-3">
+            <div>
+              <label className="block text-xs font-medium text-slate-600 dark:text-slate-400">
+                Status
+              </label>
+              <select
+                value={status}
+                onChange={(e) => setStatus(e.target.value as TaskStatus)}
+                className="mt-1 w-full rounded-md border border-slate-200 bg-white px-2.5 py-2 text-xs text-slate-900 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              >
+                <option value="todo">To Do</option>
+                <option value="in_progress">In Progress</option>
+                <option value="in_review">In Review</option>
+                <option value="done">Done</option>
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-600 dark:text-slate-400">
+                Priority
+              </label>
+              <select
+                value={priority}
+                onChange={(e) => setPriority(e.target.value as TaskPriority)}
+                className="mt-1 w-full rounded-md border border-slate-200 bg-white px-2.5 py-2 text-xs text-slate-900 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              >
+                <option value="low">Low</option>
+                <option value="medium">Medium</option>
+                <option value="high">High</option>
+                <option value="urgent">Urgent</option>
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-600 dark:text-slate-400">
+                Story Points
+              </label>
+              <select
+                value={storyPoints}
+                onChange={(e) => setStoryPoints(Number(e.target.value))}
+                className="mt-1 w-full rounded-md border border-slate-200 bg-white px-2.5 py-2 font-mono text-xs tabular-nums text-slate-900 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              >
+                {[1, 2, 3, 5, 8, 13, 21].map((pts) => (
+                  <option key={pts} value={pts}>
+                    {pts} pts
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-600 dark:text-slate-400">
+                Assignee / CLI Agent
+              </label>
+              <select
+                value={assigneeId}
+                onChange={(e) => {
+                  const id = e.target.value;
+                  setAssigneeId(id);
+                  const m = members.find((mem) => mem.id === id);
+                  if (m?.cliKind) setSelectedCli(m.cliKind);
+                }}
+                className="mt-1 w-full rounded-md border border-slate-200 bg-white px-2.5 py-2 text-xs text-slate-900 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              >
+                <option value="">Unassigned</option>
+                {members.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-600 dark:text-slate-400">
+                Sprint
+              </label>
+              <select
+                value={sprintId}
+                onChange={(e) => setSprintId(e.target.value)}
+                className="mt-1 w-full rounded-md border border-slate-200 bg-white px-2.5 py-2 text-xs text-slate-900 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              >
+                <option value="">Backlog</option>
+                {sprints
+                  .filter((s) => s.status !== 'completed' || s.id === sprintId)
+                  .map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.name} ({s.status})
+                    </option>
+                  ))}
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-600 dark:text-slate-400">
+                Pipeline State
+              </label>
+              <select
+                value={pipelineState}
+                onChange={(e) => setPipelineState(e.target.value as PipelineState)}
+                className="mt-1 w-full rounded-md border border-slate-200 bg-white px-2.5 py-2 text-xs text-slate-900 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              >
+                <option value="idle">Idle</option>
+                <option value="queued">Queued for n8n</option>
+                <option value="running">Running</option>
+                <option value="completed">Completed</option>
+                <option value="failed">Failed</option>
+              </select>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <div>
+              <label className="block text-xs font-medium text-slate-600 dark:text-slate-400">
+                Git Branch
+              </label>
+              <input
+                type="text"
+                value={repoBranch}
+                onChange={(e) => setRepoBranch(e.target.value)}
+                placeholder="feat/cad-115-..."
+                className="mt-1 w-full rounded-md border border-slate-200 bg-white px-3 py-2 font-mono text-xs text-slate-900 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-600 dark:text-slate-400">
+                Pull Request URL
+              </label>
+              <div className="mt-1 flex items-center gap-1.5">
+                <input
+                  type="url"
+                  value={prUrl}
+                  onChange={(e) => setPrUrl(e.target.value)}
+                  placeholder="https://github.com/..."
+                  className="w-full rounded-md border border-slate-200 bg-white px-3 py-2 font-mono text-xs text-slate-900 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                />
+                {prUrl && (prUrl.startsWith('https://') || prUrl.startsWith('http://')) && (
+                  <a
+                    href={prUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    title="Open Pull Request"
+                    className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-slate-200 text-slate-500 hover:text-slate-900 dark:border-slate-700 dark:text-slate-400 dark:hover:text-slate-100"
+                  >
+                    <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+                  </a>
+                )}
+              </div>
+            </div>
+          </div>
+
+          {/* Agent CLI Dispatch Block */}
+          <div className="border-t border-slate-200 pt-5 dark:border-slate-800">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                Agent CLI &amp; n8n Dispatch Command
+              </h3>
+              <div className="flex items-center gap-2">
+                <select
+                  value={selectedCli}
+                  onChange={(e) => setSelectedCli(e.target.value as AgentCliKind)}
+                  aria-label="Choose CLI agent binary"
+                  className="rounded border border-slate-200 bg-white px-2 py-1 text-xs text-slate-700 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200"
+                >
+                  <option value="codex">Codex CLI</option>
+                  <option value="claude-code">Claude Code</option>
+                  <option value="agy">Agy CLI</option>
+                </select>
+                <button
+                  type="button"
+                  onClick={handleQuickQueue}
+                  disabled={saving}
+                  className="inline-flex whitespace-nowrap items-center gap-1 rounded bg-blue-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-50"
+                >
+                  <Play className="h-3 w-3" aria-hidden="true" />
+                  Queue for n8n
+                </button>
+              </div>
+            </div>
+
+            <div className="relative mt-2.5">
+              <pre className="overflow-x-auto rounded-md border border-slate-200 bg-slate-950 p-3 pr-10 font-mono text-[11px] leading-relaxed text-slate-200 dark:border-slate-800">
+                <code>{generatedCmd}</code>
+              </pre>
+              <button
+                type="button"
+                onClick={() => {
+                  navigator.clipboard?.writeText(generatedCmd);
+                  setCopiedCmd(true);
+                  window.setTimeout(() => setCopiedCmd(false), 1800);
+                }}
+                title="Copy CLI command"
+                className="absolute right-2 top-2 inline-flex h-7 w-7 items-center justify-center rounded bg-slate-800 text-slate-200 hover:bg-slate-700"
+              >
+                {copiedCmd ? (
+                  <Check className="h-3.5 w-3.5 text-emerald-400" aria-hidden="true" />
+                ) : (
+                  <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                )}
+              </button>
+            </div>
+
+            {task.lastAgentRun && (
+              <div className="mt-3 text-xs text-slate-600 dark:text-slate-400">
+                <span className="font-medium text-slate-900 dark:text-slate-200">
+                  Last run ({task.lastAgentRun.agentCli}):
+                </span>{' '}
+                {task.lastAgentRun.summary || 'Dispatched'}{' '}
+                {task.lastAgentRun.workflowRunId && (
+                  <span className="font-mono text-[11px] text-slate-400">
+                    · {task.lastAgentRun.workflowRunId}
+                  </span>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* Drawer Footer */}
+          <div className="flex items-center justify-between border-t border-slate-200 pt-4 dark:border-slate-800">
+            <div>
+              {confirmDelete ? (
+                <div className="flex items-center gap-2">
+                  <span className="text-xs text-red-600 dark:text-red-400">Delete {task.key}?</span>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await onDelete(task.id);
+                      onClose();
+                    }}
+                    className="rounded bg-red-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-red-700"
+                  >
+                    Confirm
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDelete(false)}
+                    className="rounded px-2 py-1 text-xs text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setConfirmDelete(true)}
+                  className="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium text-red-600 hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-950/50"
+                >
+                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  Delete
+                </button>
+              )}
+            </div>
+
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={onClose}
+                className="rounded-md px-3 py-2 text-xs font-medium text-slate-600 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={saving}
+                className="rounded-md bg-blue-600 px-4 py-2 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-50"
+              >
+                {saving ? 'Saving...' : 'Save Changes'}
+              </button>
+            </div>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+}

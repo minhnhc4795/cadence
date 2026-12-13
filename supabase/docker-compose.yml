@@ -1,0 +1,158 @@
+# Minimal self-hosted Supabase for Cadence: Postgres, PostgREST, Kong gateway, Studio.
+# Runs on its own; the dashboard compose in the repo root joins the `cadence-supabase` network.
+#
+#   cd supabase && node scripts/generate-keys.mjs && docker compose up -d
+#
+# Image tags follow the official supabase/docker compose. Bump them together.
+#
+# Host ports follow the docker-monitor grouping (D:/Repo/docker-monitor/server.js):
+# group "cadence" owns 3000-3999 -> dashboard 3001, Kong/Studio 3010, Postgres 3020.
+name: cadence-supabase
+
+services:
+  db:
+    image: supabase/postgres:15.8.1.085
+    container_name: cadence-supabase-db
+    restart: unless-stopped
+    command: ["postgres", "-c", "config_file=/etc/postgresql/postgresql.conf", "-c", "log_min_messages=fatal"]
+    environment:
+      POSTGRES_HOST: /var/run/postgresql
+      PGPORT: 5432
+      POSTGRES_PORT: 5432
+      PGPASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      PGDATABASE: postgres
+      POSTGRES_DB: postgres
+      JWT_SECRET: ${JWT_SECRET}
+      JWT_EXP: ${JWT_EXPIRY:-3600}
+    volumes:
+      - ./volumes/db/roles.sql:/docker-entrypoint-initdb.d/init-scripts/99-roles.sql:ro
+      - ./volumes/db/jwt.sql:/docker-entrypoint-initdb.d/init-scripts/99-jwt.sql:ro
+      - db_data:/var/lib/postgresql/data
+    ports:
+      # Direct Postgres access for psql or migrations from the host. Loopback only.
+      - "${POSTGRES_BIND_IP:-127.0.0.1}:${POSTGRES_HOST_PORT:-3020}:5432"
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres", "-h", "localhost"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 60s
+
+  # Applies ../supabase/migrations/*.sql in order on every `up`. The files are idempotent.
+  migrate:
+    image: supabase/postgres:15.8.1.085
+    container_name: cadence-supabase-migrate
+    restart: "no"
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      PGHOST: db
+      PGPORT: 5432
+      PGUSER: postgres
+      PGPASSWORD: ${POSTGRES_PASSWORD}
+      PGDATABASE: postgres
+    volumes:
+      - ./migrations:/migrations:ro
+    entrypoint:
+      - bash
+      - -ec
+      - |
+        for f in /migrations/*.sql; do
+          echo "Applying $$f"
+          psql -v ON_ERROR_STOP=1 -q -f "$$f"
+        done
+        echo "Migrations applied."
+
+  rest:
+    image: postgrest/postgrest:v12.2.12
+    container_name: cadence-supabase-rest
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    command: ["postgrest"]
+    environment:
+      PGRST_DB_URI: postgres://authenticator:${POSTGRES_PASSWORD}@db:5432/postgres
+      PGRST_DB_SCHEMAS: ${PGRST_DB_SCHEMAS:-public}
+      PGRST_DB_ANON_ROLE: anon
+      PGRST_JWT_SECRET: ${JWT_SECRET}
+      PGRST_DB_USE_LEGACY_GUCS: "false"
+      PGRST_APP_SETTINGS_JWT_SECRET: ${JWT_SECRET}
+      PGRST_APP_SETTINGS_JWT_EXP: ${JWT_EXPIRY:-3600}
+
+  meta:
+    image: supabase/postgres-meta:v0.91.0
+    container_name: cadence-supabase-meta
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      PG_META_PORT: 8080
+      PG_META_DB_HOST: db
+      PG_META_DB_PORT: 5432
+      PG_META_DB_NAME: postgres
+      PG_META_DB_USER: supabase_admin
+      PG_META_DB_PASSWORD: ${POSTGRES_PASSWORD}
+
+  studio:
+    image: supabase/studio:2025.06.30-sha-6f5982d
+    container_name: cadence-supabase-studio
+    restart: unless-stopped
+    depends_on:
+      meta:
+        condition: service_started
+    environment:
+      # Next.js binds to $HOSTNAME, which Docker sets to the container id. Listen on all
+      # interfaces so the image's healthcheck (http://localhost:3000) can reach it.
+      HOSTNAME: "::"
+      STUDIO_PG_META_URL: http://meta:8080
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      DEFAULT_ORGANIZATION_NAME: Cadence
+      DEFAULT_PROJECT_NAME: Cadence
+      SUPABASE_URL: http://kong:8000
+      SUPABASE_PUBLIC_URL: ${SUPABASE_PUBLIC_URL:-http://localhost:3010}
+      SUPABASE_ANON_KEY: ${ANON_KEY}
+      SUPABASE_SERVICE_KEY: ${SERVICE_ROLE_KEY}
+      AUTH_JWT_SECRET: ${JWT_SECRET}
+      NEXT_PUBLIC_ENABLE_LOGS: "false"
+
+  kong:
+    image: kong:2.8.1
+    container_name: cadence-supabase-kong
+    restart: unless-stopped
+    depends_on:
+      rest:
+        condition: service_started
+      studio:
+        condition: service_started
+    ports:
+      # API gateway (REST at /rest/v1) and Studio at /. Loopback only by default.
+      - "${KONG_BIND_IP:-127.0.0.1}:${KONG_HTTP_PORT:-3010}:8000"
+    environment:
+      KONG_DATABASE: "off"
+      KONG_DECLARATIVE_CONFIG: /home/kong/kong.yml
+      KONG_DNS_ORDER: LAST,A,CNAME
+      KONG_PLUGINS: request-transformer,cors,key-auth,acl,basic-auth
+      KONG_NGINX_PROXY_PROXY_BUFFER_SIZE: 160k
+      KONG_NGINX_PROXY_PROXY_BUFFERS: 64 160k
+      SUPABASE_ANON_KEY: ${ANON_KEY}
+      SUPABASE_SERVICE_KEY: ${SERVICE_ROLE_KEY}
+      DASHBOARD_USERNAME: ${DASHBOARD_USERNAME}
+      DASHBOARD_PASSWORD: ${DASHBOARD_PASSWORD}
+    volumes:
+      - ./volumes/api/kong.yml:/home/kong/temp.yml:ro
+    # Substitute $SUPABASE_* and $DASHBOARD_* into the declarative config, then start Kong.
+    entrypoint: bash -c 'eval "echo \"$$(cat ~/temp.yml)\"" > ~/kong.yml && /docker-entrypoint.sh kong docker-start'
+
+volumes:
+  db_data:
+
+networks:
+  default:
+    # Fixed name so the Cadence dashboard compose can attach to it as an external network.
+    name: cadence-supabase

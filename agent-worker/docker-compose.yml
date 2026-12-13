@@ -1,0 +1,62 @@
+# Cadence agent worker: an SSH target for n8n that runs Codex / Claude Code / Agy on the repo.
+#   cd agent-worker && docker compose up -d --build
+# It joins n8n's network (no host port is needed for n8n) and the dashboard's network,
+# so agents can reach Cadence at http://cadence-dashboard:3000.
+services:
+  agent-worker:
+    build:
+      context: .
+      args:
+        CODEX_VERSION: ${CODEX_VERSION:-latest}
+        CLAUDE_CODE_VERSION: ${CLAUDE_CODE_VERSION:-latest}
+    container_name: cadence-agent-worker
+    hostname: cadence-agent-worker
+    init: true
+    environment:
+      AUTHORIZED_KEYS: ${AUTHORIZED_KEYS:-}
+      CADENCE_URL: ${CADENCE_URL:-http://cadence-dashboard:3000}
+      CADENCE_TOKEN: ${CADENCE_TOKEN:-}
+      # Register the Cadence MCP server with every agent CLI on start (true/false).
+      CADENCE_MCP: ${CADENCE_MCP:-true}
+      CODEX_ARGS: ${CODEX_ARGS:-}
+      CLAUDE_ARGS: ${CLAUDE_ARGS:-}
+      AGY_ARGS: ${AGY_ARGS:-}
+      CADENCE_LOCK_WAIT: ${CADENCE_LOCK_WAIT:-3600}
+      # clone: each task in its own clone on branch agent/<KEY>, runs in parallel. shared: one at a time in /workspace.
+      CADENCE_ISOLATION: ${CADENCE_ISOLATION:-clone}
+      CADENCE_RUNS_DIR: /runs
+      CADENCE_KEEP_RUNS: ${CADENCE_KEEP_RUNS:-false}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GIT_USER_NAME: ${GIT_USER_NAME:-Cadence Agent}
+      GIT_USER_EMAIL: ${GIT_USER_EMAIL:-agent@cadence.local}
+    volumes:
+      # The repo the agents work on. Defaults to this Cadence repo.
+      - ${AGENT_WORKSPACE:-..}:/workspace
+      - ./config:/config:ro
+      # CLI logins (~/.claude, ~/.codex, ~/.gemini) survive restarts and rebuilds.
+      - agent_home:/home/agent
+      - agent_hostkeys:/etc/ssh/hostkeys
+      # Per-task clones (CADENCE_ISOLATION=clone), on a Linux volume for fast file access.
+      - agent_runs:/runs
+    ports:
+      # Only for `ssh agent@localhost -p 2222` from this machine; n8n uses the Docker network.
+      - "127.0.0.1:${AGENT_SSH_PORT:-2222}:2222"
+    networks:
+      - n8n
+      - cadence
+    restart: unless-stopped
+
+volumes:
+  agent_home:
+  agent_hostkeys:
+  agent_runs:
+
+networks:
+  n8n:
+    name: ${N8N_NETWORK:-audiobook-net}
+    external: true
+  cadence:
+    name: ${CADENCE_NETWORK:-cadence_default}
+    external: true
