@@ -10,12 +10,18 @@ import { buildAgentPrompt, buildCliCommand, buildN8nWorkflowJson } from './src/s
 import type {
   AgentCliKind,
   AgentRunUsage,
+  FindingSeverity,
+  FindingState,
   PipelineState,
   Project,
   RealtimeMessage,
+  ReviewFinding,
+  ReviewKind,
+  ReviewVerdict,
   SprintStatus,
   Task,
   TaskPriority,
+  TaskReview,
   TaskStatus,
   TaskType,
 } from './src/shared/types.ts';
@@ -24,6 +30,7 @@ import {
   WorkspaceStore,
   hashSecret,
   safeEqualHex,
+  type FindingInput,
   type SprintPatch,
   type TaskPatch,
   type TokenScope,
@@ -36,6 +43,7 @@ import {
   TASK_STATUS_IDS,
   dispatchBlocker,
   isDelivered,
+  labelDef,
 } from './src/shared/workflow.ts';
 
 dotenv.config();
@@ -54,6 +62,17 @@ const VALID_PIPELINE_STATES = new Set<PipelineState>([
   'completed',
   'failed',
 ]);
+const VALID_REVIEW_KINDS = new Set<ReviewKind>(['audit', 'qc']);
+const VALID_VERDICTS = new Set<ReviewVerdict>(['pass', 'fail']);
+const VALID_SEVERITIES = new Set<FindingSeverity>(['low', 'medium', 'high', 'urgent']);
+const MAX_FINDINGS = 50;
+const COMMIT_SHA_PATTERN = /^[0-9a-f]{7,64}$/i;
+const REVIEW_LABEL: Record<ReviewKind, { reviewer: string; origin: string }> = {
+  audit: { reviewer: 'Bug Police', origin: 'bug-police' },
+  qc: { reviewer: 'QC EOD', origin: 'qc-defect' },
+};
+/** Statuses a failing review sends back to the Dev runner from. */
+const REVIEW_STATUSES = new Set<TaskStatus>(['in_review', 'ready_to_merge']);
 const VALID_SPRINT_STATUSES = new Set<SprintStatus>(['planned', 'active', 'completed']);
 const PROJECT_KEY_PATTERN = /^[A-Z][A-Z0-9]{1,9}$/;
 // A folder under the agent worker's repos root. Every segment starts with a letter or digit,
@@ -195,6 +214,48 @@ const route =
 function projectRefOf(req: Request): string {
   const source = { ...(req.query as Record<string, unknown>), ...(req.body ?? {}) };
   return sanitizeString(source.project ?? source.projectKey ?? source.projectId, 64);
+}
+
+/** Adds and removes labels, keeping the cap. */
+function withLabels(labels: string[], add: string[], remove: string[]): string[] {
+  const kept = labels.filter((l) => !remove.includes(l) && !add.includes(l));
+  return sanitizeLabels([...kept, ...add]);
+}
+
+function parseFinding(value: unknown, index: number): FindingInput & { spinOff: boolean } {
+  if (!value || typeof value !== 'object') throw new HttpError(400, `findings[${index}] must be an object.`);
+  const f = value as Record<string, unknown>;
+  if (!VALID_SEVERITIES.has(f.severity as FindingSeverity)) {
+    throw new HttpError(400, `findings[${index}].severity must be low, medium, high or urgent.`);
+  }
+  const title = sanitizeString(f.title, 180);
+  if (!title) throw new HttpError(400, `findings[${index}].title is required.`);
+  const line = Number(f.line);
+  return {
+    severity: f.severity as FindingSeverity,
+    title,
+    detail: sanitizeString(f.detail, 2000),
+    file: sanitizeString(f.file, 300),
+    line: Number.isInteger(line) && line > 0 && line < 10_000_000 ? line : null,
+    evidence: sanitizeString(f.evidence, 4000),
+    state: 'open',
+    spunOffTaskId: null,
+    spinOff: f.spinOff === true,
+  };
+}
+
+/** Body of the backlog ticket a finding is spun off into. */
+function spinOffDescription(finding: Pick<ReviewFinding, 'severity' | 'detail' | 'file' | 'line' | 'evidence'>, source: { key: string; reviewer: string; commitSha: string }): string {
+  const where = finding.file ? `${finding.file}${finding.line ? `:${finding.line}` : ''}` : '';
+  return [
+    `Found in ${source.key} by ${source.reviewer}${source.commitSha ? ` at ${source.commitSha.slice(0, 12)}` : ''} (severity ${finding.severity}).`,
+    where ? `Location: ${where}` : '',
+    finding.detail,
+    finding.evidence ? `Evidence:\n${finding.evidence}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n\n')
+    .slice(0, 2000);
 }
 
 async function startServer() {
@@ -399,6 +460,9 @@ async function startServer() {
         { method: 'POST', path: '/api/v1/tasks', description: 'Create a backlog or sprint task in a project' },
         { method: 'PATCH', path: '/api/v1/tasks/:idOrKey', description: 'Update any task fields' },
         { method: 'PATCH', path: '/api/v1/tasks/:idOrKey/status', description: 'Fast status update for CLI agents' },
+        { method: 'GET', path: '/api/v1/tasks/:idOrKey/reviews', description: 'Audit and QC reviews of a task with their findings, and its open findings' },
+        { method: 'POST', path: '/api/v1/tasks/:idOrKey/reviews', description: 'Record an audit (Bug Police) or QC review: kind, verdict, commitSha, summary, evidence, findings[] (spinOff: true moves one to a backlog bug). Applies labels and status.' },
+        { method: 'PATCH', path: '/api/v1/findings/:id', description: 'Mark a finding fixed / wont_fix / open, or spinOff: true into a backlog bug (body: state, spinOff, note)' },
         { method: 'GET', path: '/api/v1/sprints', description: 'List sprints with live velocity counts (query: project)' },
         { method: 'POST', path: '/api/v1/sprints', description: 'Create a new planned sprint in a project' },
         { method: 'PATCH', path: '/api/v1/sprints/:id', description: 'Start or complete a sprint' },
@@ -532,6 +596,250 @@ async function startServer() {
     return sprint.id;
   }
 
+  /** Resolves a "found in" ticket reference (key or id) within a project; empty means none. */
+  async function foundInRef(value: unknown, projectId: string): Promise<string | null> {
+    const ref = sanitizeString(value, 64);
+    if (!ref) return null;
+    const source = await store.findTask(ref);
+    if (!source) throw new HttpError(400, `foundIn task '${ref}' does not exist.`);
+    if (source.projectId !== projectId) throw new HttpError(400, 'foundIn task belongs to another project.');
+    return source.id;
+  }
+
+  /**
+   * Agents move a ticket past or back from review only on the record of a review:
+   * in_review -> ready_to_merge needs the latest audit and QC to pass; leaving in_review or
+   * ready_to_merge backwards needs a failing review (or a merge-conflict label from the Tech Lead).
+   * Humans in the dashboard are not gated. CADENCE_REVIEW_GATE=false turns the gate off.
+   */
+  async function assertReviewGate(task: Task, to: TaskStatus, labels: string[]): Promise<void> {
+    if (process.env.CADENCE_REVIEW_GATE?.trim().toLowerCase() === 'false') return;
+    const from = task.status;
+    const order = (s: TaskStatus) => TASK_STATUS_IDS.indexOf(s);
+    if (from === 'in_review' && to === 'ready_to_merge') {
+      const latest = await store.latestReviews(task.id);
+      if (latest.audit?.verdict !== 'pass' || latest.qc?.verdict !== 'pass') {
+        throw new HttpError(
+          409,
+          `${task.key} needs a passing audit and a passing QC review before Ready to Merge (latest audit: ${latest.audit?.verdict ?? 'none'}, QC: ${latest.qc?.verdict ?? 'none'}). Record them with cadence_add_review.`
+        );
+      }
+      return;
+    }
+    if (REVIEW_STATUSES.has(from) && order(to) < order(from)) {
+      if (labels.includes('merge-conflict')) return;
+      const open = await store.openFindings(task.id);
+      if (open.length === 0) {
+        throw new HttpError(
+          409,
+          `${task.key} goes back from ${STATUS_LABELS[from]} only with a reason: record a failing review with cadence_add_review (it moves the ticket itself), or label it merge-conflict.`
+        );
+      }
+    }
+  }
+
+  /** Creates the backlog bug a finding is spun off into, linked back to its ticket. */
+  async function createSpinOffTask(
+    source: Task,
+    finding: Pick<ReviewFinding, 'severity' | 'title' | 'detail' | 'file' | 'line' | 'evidence'>,
+    review: { kind: ReviewKind; reviewer: string; commitSha: string },
+    actor: Actor
+  ): Promise<Task> {
+    const lane = source.labels.find((l) => labelDef(l)?.group === 'lane');
+    const task = await store.createTask(source.projectId, {
+      title: finding.title,
+      description: spinOffDescription(finding, { key: source.key, reviewer: review.reviewer, commitSha: review.commitSha }),
+      status: 'backlog',
+      priority: finding.severity,
+      type: 'bug',
+      sprintId: null,
+      labels: sanitizeLabels([...(lane ? [lane] : []), REVIEW_LABEL[review.kind].origin]),
+      foundInTaskId: source.id,
+    });
+    await broadcastTask('task:created', task);
+    await recordActivity({
+      projectId: source.projectId,
+      actorName: actor.name,
+      actorKind: actor.kind,
+      agentCli: actor.agentCli,
+      action: `Created ${task.key} in Backlog from a ${review.reviewer} finding on ${source.key}`,
+      taskKey: task.key,
+      taskId: task.id,
+      details: `${task.title} (${finding.severity})`,
+    });
+    return task;
+  }
+
+  async function broadcastReview(reviewId: string): Promise<TaskReview | null> {
+    const review = await store.getReview(reviewId);
+    if (review) broadcast({ type: 'review:updated', payload: review });
+    return review;
+  }
+
+  /**
+   * Records an audit or QC review of a ticket and applies it: spun-off findings become backlog bugs,
+   * a pass closes earlier open findings of that kind, the audit-* labels follow the audit verdict,
+   * a fail sends the ticket back to In Progress (re-dispatching the Dev runner), and a QC pass on top
+   * of a passing audit moves it to Ready to Merge.
+   */
+  async function handleCreateReview(req: Request, res: Response, idOrKey: string, actor: Actor) {
+    const task = await store.findTask(idOrKey);
+    if (!task) throw new HttpError(404, `Task '${idOrKey}' not found.`);
+
+    const kind = req.body?.kind as ReviewKind;
+    if (!VALID_REVIEW_KINDS.has(kind)) throw new HttpError(400, 'kind must be "audit" (Bug Police) or "qc" (QC).');
+    const verdict = req.body?.verdict as ReviewVerdict;
+    if (!VALID_VERDICTS.has(verdict)) throw new HttpError(400, 'verdict must be "pass" or "fail".');
+    const commitSha = sanitizeString(req.body?.commitSha, 64);
+    if (commitSha && !COMMIT_SHA_PATTERN.test(commitSha)) throw new HttpError(400, 'commitSha must be a hex git commit id.');
+
+    const rawFindings: unknown[] = Array.isArray(req.body?.findings) ? req.body.findings : [];
+    if (rawFindings.length > MAX_FINDINGS) throw new HttpError(400, `At most ${MAX_FINDINGS} findings per review.`);
+    const findings = rawFindings.map(parseFinding);
+    const kept = findings.filter((f) => !f.spinOff);
+    if (verdict === 'pass' && kept.length > 0) {
+      throw new HttpError(
+        400,
+        'A passing review cannot leave findings open on the ticket: mark them spinOff: true (backlog bug) or fail the review.'
+      );
+    }
+    if (verdict === 'fail' && kept.length === 0) {
+      throw new HttpError(400, 'A failing review needs at least one finding that stays on the ticket (spinOff false): it is what the Dev runner fixes.');
+    }
+
+    const reviewer = sanitizeString(req.body?.reviewer, 60) || REVIEW_LABEL[kind].reviewer;
+    const spunOffTasks: Task[] = [];
+    for (const f of findings) {
+      if (!f.spinOff) continue;
+      const spun = await createSpinOffTask(task, f, { kind, reviewer, commitSha }, actor);
+      f.state = 'spun_off';
+      f.spunOffTaskId = spun.id;
+      spunOffTasks.push(spun);
+    }
+
+    const review = await store.createReview({
+      projectId: task.projectId,
+      taskId: task.id,
+      kind,
+      verdict,
+      reviewer,
+      agentCli: actor.agentCli,
+      commitSha,
+      branch: sanitizeString(req.body?.branch, 100) || task.repoBranch,
+      summary: sanitizeString(req.body?.summary, 1000),
+      evidence: sanitizeString(req.body?.evidence, 8000),
+      findings: findings.map(({ spinOff: _spinOff, ...f }) => f),
+    });
+    broadcast({ type: 'review:recorded', payload: review });
+
+    if (verdict === 'pass') {
+      const note = `Resolved: ${reviewer} passed${commitSha ? ` at ${commitSha.slice(0, 12)}` : ''}.`;
+      for (const id of await store.closeOpenFindings(task.id, kind, review.id, note)) await broadcastReview(id);
+    }
+
+    // Apply the verdict to the ticket.
+    const patch: TaskPatch = {};
+    let statusNote = '';
+    if (kind === 'audit') {
+      patch.labels =
+        verdict === 'pass'
+          ? withLabels(task.labels, ['audit-passed'], ['audit-blocked'])
+          : withLabels(task.labels, ['audit-blocked'], ['audit-passed']);
+    }
+    if (verdict === 'fail') {
+      // The fix makes a new commit, so an earlier passing audit no longer covers the branch.
+      if (kind === 'qc') patch.labels = withLabels(task.labels, [], ['audit-passed']);
+      if (REVIEW_STATUSES.has(task.status)) patch.status = 'in_progress';
+      else statusNote = `Status ${STATUS_LABELS[task.status]} left as is (only In Review and Ready to Merge go back to In Progress).`;
+    } else if (kind === 'qc' && task.status === 'in_review') {
+      const audit = (await store.latestReviews(task.id)).audit;
+      if (audit?.verdict !== 'pass') {
+        statusNote = 'QC passed, but there is no passing audit yet: the ticket stays In Review.';
+      } else if (audit.commitSha && commitSha && audit.commitSha !== commitSha) {
+        statusNote = `QC passed at ${commitSha.slice(0, 12)} but the passing audit is of ${audit.commitSha.slice(0, 12)}: the ticket stays In Review until the audit covers this commit.`;
+      } else {
+        patch.status = 'ready_to_merge';
+      }
+    }
+    if (patch.labels && patch.labels.join() === task.labels.join()) delete patch.labels;
+
+    let updated = task;
+    if (Object.keys(patch).length > 0) {
+      updated = (await store.updateTask(task.id, patch, task)) ?? task;
+      await broadcastTask('task:updated', updated);
+    }
+
+    const open = kept.length;
+    await recordActivity({
+      projectId: task.projectId,
+      actorName: actor.agentCli ? `${reviewer} (${actor.name})` : reviewer,
+      actorKind: actor.kind,
+      agentCli: actor.agentCli,
+      action:
+        `${reviewer} ${kind === 'audit' ? 'audit' : 'QC'} ${verdict === 'pass' ? 'passed' : 'failed'} on ${task.key}` +
+        (updated.status !== task.status ? ` -> ${STATUS_LABELS[updated.status]}` : ''),
+      taskKey: task.key,
+      taskId: task.id,
+      details:
+        [
+          review.summary,
+          open ? `${open} open finding${open === 1 ? '' : 's'}` : '',
+          spunOffTasks.length ? `spun off ${spunOffTasks.map((t) => t.key).join(', ')}` : '',
+          statusNote,
+        ]
+          .filter(Boolean)
+          .join(' · ') || undefined,
+    });
+
+    const result = shouldDispatch(task, updated, actor) ? await dispatchToN8n(updated, actor) : updated;
+    res.status(201).json({ review, task: result, spunOffTasks, ...(statusNote ? { statusNote } : {}) });
+  }
+
+  /** Changes a finding's state: fixed, wont_fix, reopen (open), or spinOff into a backlog bug. */
+  async function handleUpdateFinding(req: Request, res: Response, findingId: string, actor: Actor) {
+    const finding = await store.getFinding(findingId);
+    if (!finding) throw new HttpError(404, `Finding '${findingId}' not found.`);
+    const review = await store.getReview(finding.reviewId);
+    const task = await store.findTask(finding.taskId);
+    if (!review || !task) throw new HttpError(404, 'The review or ticket of this finding is gone.');
+
+    const note = req.body?.note !== undefined ? sanitizeString(req.body.note, 500) : undefined;
+    let spunOff: Task | null = null;
+    let state: FindingState | undefined;
+    if (req.body?.spinOff === true) {
+      if (finding.state === 'spun_off') throw new HttpError(409, 'This finding is already spun off.');
+      spunOff = await createSpinOffTask(task, finding, review, actor);
+      state = 'spun_off';
+    } else if (req.body?.state !== undefined) {
+      if (!['open', 'fixed', 'wont_fix'].includes(req.body.state)) {
+        throw new HttpError(400, 'state must be open, fixed or wont_fix (use spinOff: true to move it to the backlog).');
+      }
+      if (finding.state === 'spun_off') throw new HttpError(409, 'A spun-off finding is tracked by its own ticket.');
+      state = req.body.state;
+    }
+    if (state === undefined && note === undefined) throw new HttpError(400, 'Give state, spinOff or note.');
+
+    const updated = await store.updateFinding(finding.id, {
+      ...(state ? { state } : {}),
+      ...(note !== undefined ? { resolutionNote: note } : {}),
+      ...(spunOff ? { spunOffTaskId: spunOff.id } : {}),
+    });
+    await broadcastReview(finding.reviewId);
+    if (state && state !== finding.state) {
+      await recordActivity({
+        projectId: task.projectId,
+        actorName: actor.name,
+        actorKind: actor.kind,
+        agentCli: actor.agentCli,
+        action: `Marked a ${review.reviewer} finding on ${task.key} ${state.replace('_', ' ')}`,
+        taskKey: task.key,
+        taskId: task.id,
+        details: [finding.title, note, spunOff ? `-> ${spunOff.key}` : ''].filter(Boolean).join(' · '),
+      });
+    }
+    res.json({ finding: updated, ...(spunOff ? { spunOffTask: spunOff } : {}) });
+  }
+
   async function handleCreateTask(req: Request, res: Response, actor: Actor) {
     const title = sanitizeString(req.body?.title, 180);
     if (!title) throw new HttpError(400, 'Task title is required (max 180 chars).');
@@ -570,6 +878,7 @@ async function startServer() {
       repoBranch: sanitizeString(req.body?.repoBranch, 100),
       prUrl: sanitizeSafeUrl(req.body?.prUrl),
       pipelineState: VALID_PIPELINE_STATES.has(req.body?.pipelineState) ? req.body.pipelineState : 'idle',
+      foundInTaskId: await foundInRef(req.body?.foundIn ?? req.body?.foundInTaskId, projectId),
     });
 
     const velocity = await broadcastTask('task:created', task);
@@ -644,6 +953,16 @@ async function startServer() {
     if (req.body?.pipelineState !== undefined) {
       if (!VALID_PIPELINE_STATES.has(req.body.pipelineState)) throw new HttpError(400, 'Invalid pipelineState.');
       patch.pipelineState = req.body.pipelineState;
+    }
+
+    if (req.body?.foundIn !== undefined || req.body?.foundInTaskId !== undefined) {
+      const ref = req.body.foundIn ?? req.body.foundInTaskId;
+      patch.foundInTaskId = ref === null || ref === '' ? null : await foundInRef(ref, existing.projectId);
+      if (patch.foundInTaskId === existing.id) throw new HttpError(400, 'A task cannot be found in itself.');
+    }
+
+    if (patch.status && patch.status !== existing.status && actor.kind !== 'human') {
+      await assertReviewGate(existing, patch.status, patch.labels ?? existing.labels);
     }
 
     const summary = sanitizeString(req.body?.summary, 500);
@@ -984,6 +1303,10 @@ async function startServer() {
 
   app.delete('/api/workspace/tasks/:idOrKey', requireWorkspaceAccess, route((req, res) => handleDeleteTask(req, res, WORKSPACE_USER)));
 
+  app.patch('/api/workspace/findings/:id', requireWorkspaceAccess, route((req, res) =>
+    handleUpdateFinding(req, res, req.params.id, WORKSPACE_USER)
+  ));
+
   app.post('/api/workspace/sprints', requireWorkspaceAccess, route((req, res) => handleCreateSprint(req, res, WORKSPACE_USER)));
 
   app.patch('/api/workspace/sprints/:id', requireWorkspaceAccess, route((req, res) =>
@@ -1082,9 +1405,24 @@ async function startServer() {
     const task = await store.findTask(req.params.idOrKey);
     if (!task) throw new HttpError(404, `Task '${req.params.idOrKey}' not found.`);
     // The project rides along so the agent worker can pick the repo to clone (cadence-run).
-    const project = await store.findProject(task.projectId);
-    res.json({ task, project });
+    const [project, openFindings] = await Promise.all([store.findProject(task.projectId), store.openFindings(task.id)]);
+    res.json({ task, project, openFindings });
   }));
+
+  app.get('/api/v1/tasks/:idOrKey/reviews', requireExternalAgentAuth, route(async (req, res) => {
+    const task = await store.findTask(req.params.idOrKey);
+    if (!task) throw new HttpError(404, `Task '${req.params.idOrKey}' not found.`);
+    const [reviews, openFindings] = await Promise.all([store.listReviews({ taskId: task.id }), store.openFindings(task.id)]);
+    res.json({ taskKey: task.key, count: reviews.length, openFindings, reviews });
+  }));
+
+  app.post('/api/v1/tasks/:idOrKey/reviews', requireExternalAgentAuth, route((req, res) =>
+    handleCreateReview(req, res, req.params.idOrKey, agentActor(req, 'Review Bot'))
+  ));
+
+  app.patch('/api/v1/findings/:id', requireExternalAgentAuth, route((req, res) =>
+    handleUpdateFinding(req, res, req.params.id, agentActor(req, 'External Agent API'))
+  ));
 
   app.post('/api/v1/tasks', requireExternalAgentAuth, route((req, res) =>
     handleCreateTask(req, res, agentActor(req, 'External Agent API'))
@@ -1151,6 +1489,8 @@ async function startServer() {
     }
 
     const baseUrl = getBaseUrl(req);
+    // A ticket back from review carries its open findings into the Dev runner's prompt.
+    const openFindings = await store.openFindings(claimed.task.id);
     await broadcastTask('task:updated', claimed.task);
     await recordActivity({
       projectId: claimed.task.projectId,
@@ -1167,8 +1507,9 @@ async function startServer() {
       claimed: true,
       agentCli: claimed.agentCli,
       task: claimed.task,
-      prompt: buildAgentPrompt(claimed.task),
+      prompt: buildAgentPrompt(claimed.task, openFindings),
       cliCommand: buildCliCommand(claimed.agentCli, claimed.task, baseUrl),
+      openFindings,
     });
   }));
 

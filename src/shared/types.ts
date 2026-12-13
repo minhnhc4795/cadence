@@ -96,9 +96,58 @@ export interface Task {
   prUrl: string;
   pipelineState: PipelineState;
   lastAgentRun?: AgentRunMeta;
+  /** The ticket whose review found this bug (a finding spun off, or a defect found after merge). */
+  foundInTaskId?: string | null;
   createdAt: string;
   updatedAt: string;
   completedAt: string | null;
+}
+
+// ---- Reviews: Bug Police audits and QC runs on a ticket's repoBranch ----
+
+/** audit = Bug Police (17:00), qc = QC EOD (18:00). */
+export type ReviewKind = 'audit' | 'qc';
+export type ReviewVerdict = 'pass' | 'fail';
+export type FindingSeverity = 'low' | 'medium' | 'high' | 'urgent';
+/** open: must be fixed on the ticket's branch; spun_off: moved to its own backlog ticket. */
+export type FindingState = 'open' | 'fixed' | 'wont_fix' | 'spun_off';
+
+export interface ReviewFinding {
+  id: string;
+  reviewId: string;
+  taskId: string;
+  severity: FindingSeverity;
+  title: string;
+  detail: string;
+  file: string;
+  line: number | null;
+  /** Log excerpt, failing command, reproduction or link. */
+  evidence: string;
+  state: FindingState;
+  /** The backlog ticket this finding was spun off into. */
+  spunOffTaskId: string | null;
+  resolutionNote: string;
+  updatedAt: string;
+}
+
+/** One review run on a ticket: append-only, newest first in lists. */
+export interface TaskReview {
+  id: string;
+  projectId: string;
+  taskId: string;
+  kind: ReviewKind;
+  verdict: ReviewVerdict;
+  /** Who ran it, e.g. "Bug Police" or "QC EOD". */
+  reviewer: string;
+  agentCli?: AgentCliKind;
+  /** The repoBranch commit that was reviewed. */
+  commitSha: string;
+  branch: string;
+  summary: string;
+  /** Test evidence: CI output, AC checklist, links. Markdown. */
+  evidence: string;
+  createdAt: string;
+  findings: ReviewFinding[];
 }
 
 export interface BurndownPoint {
@@ -200,6 +249,8 @@ export interface WorkspaceState {
   activities: ActivityEvent[];
   /** Most recent agent runs, newest first (capped server-side). */
   agentRuns: AgentRun[];
+  /** Recent reviews with their findings, newest first (capped server-side). */
+  reviews: TaskReview[];
   velocityByProject: Record<string, VelocitySnapshot>;
   tokens: ApiTokenPublic[];
   envTokenConfigured: boolean;
@@ -222,4 +273,6 @@ export type RealtimeMessage =
   | { type: 'sprint:updated'; payload: ProjectScopedPayload & { sprint: Sprint; sprints: Sprint[]; tasks: Task[] } }
   | { type: 'activity:created'; payload: ActivityEvent }
   | { type: 'run:recorded'; payload: AgentRun }
+  | { type: 'review:recorded'; payload: TaskReview }
+  | { type: 'review:updated'; payload: TaskReview }
   | { type: 'tokens:updated'; payload: ApiTokenPublic[] };

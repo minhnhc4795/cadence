@@ -15,12 +15,14 @@ import type {
   Sprint,
   Task,
   TaskPriority,
+  TaskReview,
   TaskStatus,
   TaskType,
   TeamMember,
 } from '../shared/types.ts';
 import { DEFAULT_TASK_STATUS, TASK_STATUSES } from '../shared/workflow.ts';
 import { LabelPicker } from './LabelPicker.tsx';
+import { ReviewPanel, type FindingAction } from './ReviewPanel.tsx';
 
 interface TaskDrawerProps {
   task: Task | null;
@@ -28,6 +30,12 @@ interface TaskDrawerProps {
   members: TeamMember[];
   /** Telemetry of this task's agent runs, newest first. */
   runs?: AgentRun[];
+  /** This task's audit and QC reviews, newest first. */
+  reviews?: TaskReview[];
+  /** The project's tasks, for "found in" and spun-off links. */
+  tasks?: Task[];
+  onUpdateFinding: (findingId: string, action: FindingAction) => Promise<void>;
+  onOpenTask: (taskId: string) => void;
   onClose: () => void;
   onSave: (
     taskId: string,
@@ -54,6 +62,10 @@ export function TaskDrawer({
   sprints,
   members,
   runs = [],
+  reviews = [],
+  tasks = [],
+  onUpdateFinding,
+  onOpenTask,
   onClose,
   onSave,
   onDelete,
@@ -75,6 +87,10 @@ export function TaskDrawer({
   const [copiedCmd, setCopiedCmd] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [tab, setTab] = useState<'details' | 'review'>('details');
+
+  // A different ticket opens on its details; live updates of the same one keep the tab.
+  useEffect(() => setTab('details'), [task?.id]);
 
   useEffect(() => {
     if (!task) return;
@@ -97,6 +113,14 @@ export function TaskDrawer({
   }, [task, members]);
 
   if (!task) return null;
+
+  const openFindings = reviews.reduce((n, r) => n + r.findings.filter((f) => f.state === 'open').length, 0);
+  const tabClass = (active: boolean) =>
+    `-mb-px inline-flex items-center gap-1.5 border-b-2 px-1 pb-2 pt-2.5 text-xs font-medium transition-colors ${
+      active
+        ? 'border-blue-600 text-slate-900 dark:border-blue-400 dark:text-slate-100'
+        : 'border-transparent text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200'
+    }`;
 
   const origin = typeof window !== 'undefined' ? window.location.origin : 'https://cadence.local';
   const generatedCmd = buildCliCommand(selectedCli, { ...task, title, description, repoBranch }, origin);
@@ -177,8 +201,35 @@ export function TaskDrawer({
           </button>
         </div>
 
+        <div role="tablist" aria-label="Issue sections" className="flex gap-5 border-b border-slate-200 px-6 dark:border-slate-800">
+          <button type="button" role="tab" aria-selected={tab === 'details'} className={tabClass(tab === 'details')} onClick={() => setTab('details')}>
+            Details
+          </button>
+          <button type="button" role="tab" aria-selected={tab === 'review'} className={tabClass(tab === 'review')} onClick={() => setTab('review')}>
+            Review
+            {reviews.length > 0 && (
+              <span
+                className={`rounded-full px-1.5 font-mono text-[10px] tabular-nums ${
+                  openFindings > 0
+                    ? 'bg-red-50 text-red-700 dark:bg-red-950/60 dark:text-red-300'
+                    : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300'
+                }`}
+                title={openFindings > 0 ? `${openFindings} open finding${openFindings === 1 ? '' : 's'}` : `${reviews.length} review${reviews.length === 1 ? '' : 's'}`}
+              >
+                {openFindings > 0 ? openFindings : reviews.length}
+              </span>
+            )}
+          </button>
+        </div>
+
+        {tab === 'review' && (
+          <div className="flex-1 overflow-y-auto px-6 py-5">
+            <ReviewPanel task={task} reviews={reviews} tasks={tasks} onUpdateFinding={onUpdateFinding} onOpenTask={onOpenTask} />
+          </div>
+        )}
+
         {/* Form Body */}
-        <form onSubmit={handleSubmit} className="flex-1 space-y-5 overflow-y-auto px-6 py-5">
+        <form onSubmit={handleSubmit} hidden={tab !== 'details'} className="flex-1 space-y-5 overflow-y-auto px-6 py-5">
           <div>
             <label className="block text-xs font-medium text-slate-600 dark:text-slate-400">
               Summary

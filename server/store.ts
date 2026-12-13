@@ -6,12 +6,18 @@ import type {
   AgentRun,
   AgentRunMeta,
   ApiTokenPublic,
+  FindingSeverity,
+  FindingState,
   PipelineState,
   Project,
+  ReviewFinding,
+  ReviewKind,
+  ReviewVerdict,
   Sprint,
   SprintStatus,
   Task,
   TaskPriority,
+  TaskReview,
   TaskStatus,
   TaskType,
   TeamMember,
@@ -38,6 +44,7 @@ export interface TaskPatch {
   prUrl?: string;
   pipelineState?: PipelineState;
   lastAgentRun?: AgentRunMeta;
+  foundInTaskId?: string | null;
 }
 
 export type TaskInput = TaskPatch & { title: string };
@@ -50,7 +57,34 @@ export interface SprintPatch {
   endDate?: string;
 }
 
+export interface FindingInput {
+  severity: FindingSeverity;
+  title: string;
+  detail: string;
+  file: string;
+  line: number | null;
+  evidence: string;
+  state: FindingState;
+  spunOffTaskId: string | null;
+}
+
+export interface ReviewInput {
+  projectId: string;
+  taskId: string;
+  kind: ReviewKind;
+  verdict: ReviewVerdict;
+  reviewer: string;
+  agentCli?: AgentCliKind;
+  commitSha: string;
+  branch: string;
+  summary: string;
+  evidence: string;
+  findings: FindingInput[];
+}
+
 const ACTIVITY_LIMIT = 300;
+/** Reviews in the workspace snapshot; older ones are still served per task. */
+const REVIEW_LIMIT = 1000;
 /** Runs in the workspace snapshot: enough for the Agent Usage view's 90-day window on a busy board. */
 const AGENT_RUN_LIMIT = 2000;
 /** Ids and issue keys only ever contain these characters; anything else cannot match a row. */
@@ -158,6 +192,7 @@ const toTask = (r: Row): Task => ({
   prUrl: r.pr_url ?? '',
   pipelineState: r.pipeline_state,
   ...(r.last_agent_run ? { lastAgentRun: r.last_agent_run } : {}),
+  ...(r.found_in_task_id ? { foundInTaskId: r.found_in_task_id } : {}),
   createdAt: r.created_at,
   updatedAt: r.updated_at,
   completedAt: r.completed_at,
@@ -180,10 +215,49 @@ const fromTask = (t: Task): Row => ({
   pr_url: t.prUrl,
   pipeline_state: t.pipelineState,
   last_agent_run: t.lastAgentRun ?? null,
+  found_in_task_id: t.foundInTaskId ?? null,
   created_at: t.createdAt,
   updated_at: t.updatedAt,
   completed_at: t.completedAt,
 });
+
+const toFinding = (r: Row): ReviewFinding => ({
+  id: r.id,
+  reviewId: r.review_id,
+  taskId: r.task_id,
+  severity: r.severity,
+  title: r.title,
+  detail: r.detail ?? '',
+  file: r.file ?? '',
+  line: r.line ?? null,
+  evidence: r.evidence ?? '',
+  state: r.state,
+  spunOffTaskId: r.spun_off_task_id ?? null,
+  resolutionNote: r.resolution_note ?? '',
+  updatedAt: r.updated_at,
+});
+
+/** A task_reviews row with its review_findings embedded (PostgREST resource embedding). */
+const toReview = (r: Row): TaskReview => ({
+  id: r.id,
+  projectId: r.project_id,
+  taskId: r.task_id,
+  kind: r.kind,
+  verdict: r.verdict,
+  reviewer: r.reviewer ?? '',
+  ...(r.agent_cli ? { agentCli: r.agent_cli } : {}),
+  commitSha: r.commit_sha ?? '',
+  branch: r.branch ?? '',
+  summary: r.summary ?? '',
+  evidence: r.evidence ?? '',
+  createdAt: r.created_at,
+  findings: ((r.review_findings ?? []) as Row[])
+    .slice()
+    .sort((a, b) => (a.position ?? 0) - (b.position ?? 0))
+    .map(toFinding),
+});
+
+const REVIEW_SELECT = '*, review_findings(*)';
 
 const toActivity = (r: Row): ActivityEvent => ({
   id: r.id,
@@ -296,6 +370,7 @@ function taskPatchToRow(patch: TaskPatch): Row {
   if (patch.prUrl !== undefined) row.pr_url = patch.prUrl;
   if (patch.pipelineState !== undefined) row.pipeline_state = patch.pipelineState;
   if (patch.lastAgentRun !== undefined) row.last_agent_run = patch.lastAgentRun;
+  if (patch.foundInTaskId !== undefined) row.found_in_task_id = patch.foundInTaskId;
   return row;
 }
 
@@ -546,6 +621,7 @@ export class WorkspaceStore {
       prUrl: input.prUrl ?? '',
       pipelineState: input.pipelineState ?? 'idle',
       ...(input.lastAgentRun ? { lastAgentRun: input.lastAgentRun } : {}),
+      ...(input.foundInTaskId ? { foundInTaskId: input.foundInTaskId } : {}),
       createdAt: nowIso,
       updatedAt: nowIso,
       completedAt: isDelivered(status) ? nowIso : null,
@@ -732,6 +808,134 @@ export class WorkspaceStore {
     return must(await query, 'List agent runs').map(toAgentRun);
   }
 
+  // ---- Reviews ----
+  public async createReview(input: ReviewInput): Promise<TaskReview> {
+    const id = shortId('rev');
+    must(
+      await this.db.from('task_reviews').insert({
+        id,
+        project_id: input.projectId,
+        task_id: input.taskId,
+        kind: input.kind,
+        verdict: input.verdict,
+        reviewer: input.reviewer,
+        agent_cli: input.agentCli ?? null,
+        commit_sha: input.commitSha,
+        branch: input.branch,
+        summary: input.summary,
+        evidence: input.evidence,
+      }),
+      'Record review'
+    );
+    if (input.findings.length > 0) {
+      must(
+        await this.db.from('review_findings').insert(
+          input.findings.map((f, position) => ({
+            id: shortId('fnd'),
+            review_id: id,
+            task_id: input.taskId,
+            severity: f.severity,
+            title: f.title,
+            detail: f.detail,
+            file: f.file,
+            line: f.line,
+            evidence: f.evidence,
+            state: f.state,
+            spun_off_task_id: f.spunOffTaskId,
+            position,
+          }))
+        ),
+        'Record findings'
+      );
+    }
+    const review = await this.getReview(id);
+    if (!review) throw new StoreError('Review vanished after insert.');
+    return review;
+  }
+
+  public async getReview(id: string): Promise<TaskReview | null> {
+    if (!REF_PATTERN.test(id)) return null;
+    const row = must(await this.db.from('task_reviews').select(REVIEW_SELECT).eq('id', id).maybeSingle(), 'Load review');
+    return row ? toReview(row) : null;
+  }
+
+  /** Reviews newest first, optionally of one task or project. */
+  public async listReviews(options: { taskId?: string; projectId?: string; limit?: number } = {}): Promise<TaskReview[]> {
+    let query = this.db
+      .from('task_reviews')
+      .select(REVIEW_SELECT)
+      .order('created_at', { ascending: false })
+      .limit(Math.min(Math.max(options.limit ?? REVIEW_LIMIT, 1), REVIEW_LIMIT));
+    if (options.taskId) query = query.eq('task_id', options.taskId);
+    if (options.projectId) query = query.eq('project_id', options.projectId);
+    return must(await query, 'List reviews').map(toReview);
+  }
+
+  /** The newest review of each kind on a task. */
+  public async latestReviews(taskId: string): Promise<Partial<Record<ReviewKind, TaskReview>>> {
+    const latest: Partial<Record<ReviewKind, TaskReview>> = {};
+    for (const review of await this.listReviews({ taskId, limit: 50 })) {
+      if (!latest[review.kind]) latest[review.kind] = review;
+    }
+    return latest;
+  }
+
+  /** Findings still open on a task, oldest first: what the Dev runner has to fix. */
+  public async openFindings(taskId: string): Promise<ReviewFinding[]> {
+    if (!REF_PATTERN.test(taskId)) return [];
+    const rows = must(
+      await this.db
+        .from('review_findings')
+        .select('*')
+        .eq('task_id', taskId)
+        .eq('state', 'open')
+        .order('updated_at')
+        .order('position'),
+      'List open findings'
+    );
+    return rows.map(toFinding);
+  }
+
+  public async getFinding(id: string): Promise<ReviewFinding | null> {
+    if (!REF_PATTERN.test(id)) return null;
+    const row = must(await this.db.from('review_findings').select('*').eq('id', id).maybeSingle(), 'Load finding');
+    return row ? toFinding(row) : null;
+  }
+
+  public async updateFinding(
+    id: string,
+    patch: { state?: FindingState; resolutionNote?: string; spunOffTaskId?: string | null }
+  ): Promise<ReviewFinding | null> {
+    const row: Row = { updated_at: new Date().toISOString() };
+    if (patch.state !== undefined) row.state = patch.state;
+    if (patch.resolutionNote !== undefined) row.resolution_note = patch.resolutionNote;
+    if (patch.spunOffTaskId !== undefined) row.spun_off_task_id = patch.spunOffTaskId;
+    const rows = must(await this.db.from('review_findings').update(row).eq('id', id).select('*'), 'Update finding');
+    return rows[0] ? toFinding(rows[0]) : null;
+  }
+
+  /**
+   * Closes the open findings of earlier reviews of this kind on a task: a passing review means
+   * they no longer reproduce. Returns the ids of the reviews that changed.
+   */
+  public async closeOpenFindings(taskId: string, kind: ReviewKind, exceptReviewId: string, note: string): Promise<string[]> {
+    const reviewIds = must(
+      await this.db.from('task_reviews').select('id').eq('task_id', taskId).eq('kind', kind).neq('id', exceptReviewId),
+      'List earlier reviews'
+    ).map((r: Row) => r.id as string);
+    if (reviewIds.length === 0) return [];
+    const rows = must(
+      await this.db
+        .from('review_findings')
+        .update({ state: 'fixed', resolution_note: note, updated_at: new Date().toISOString() })
+        .in('review_id', reviewIds)
+        .eq('state', 'open')
+        .select('review_id'),
+      'Close findings'
+    );
+    return [...new Set<string>(rows.map((r: Row) => r.review_id as string))];
+  }
+
   // ---- Aggregates ----
   public async getVelocity(projectId: string): Promise<VelocitySnapshot> {
     const [sprints, tasks] = await Promise.all([
@@ -742,7 +946,7 @@ export class WorkspaceStore {
   }
 
   public async getWorkspaceState(): Promise<WorkspaceState> {
-    const [projects, sprintRows, tasks, activityRows, tokens, agentRuns] = await Promise.all([
+    const [projects, sprintRows, tasks, activityRows, tokens, agentRuns, reviews] = await Promise.all([
       this.listProjects(),
       this.db.from('sprints').select('*').order('start_date').then((r) => must(r, 'List sprints')),
       this.listTasks(),
@@ -754,6 +958,7 @@ export class WorkspaceStore {
         .then((r) => must(r, 'List activity')),
       this.getPublicTokens(),
       this.listAgentRuns(),
+      this.listReviews(),
     ]);
     const rawSprints: Sprint[] = sprintRows.map(toSprint);
 
@@ -773,6 +978,7 @@ export class WorkspaceStore {
       tasks,
       activities: activityRows.map(toActivity),
       agentRuns,
+      reviews,
       velocityByProject,
       tokens,
       envTokenConfigured: Boolean(process.env.AGENT_API_TOKEN?.trim()),

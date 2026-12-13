@@ -105,6 +105,11 @@ export const workspaceApi = {
     apiFetch<{ ok: boolean }>(`/api/workspace/tasks/${encodeURIComponent(idOrKey)}`, {
       method: 'DELETE',
     }),
+  updateFinding: (findingId: string, body: { state?: 'open' | 'fixed' | 'wont_fix'; spinOff?: true; note?: string }) =>
+    apiFetch<{ finding: unknown }>(`/api/workspace/findings/${encodeURIComponent(findingId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
   createSprint: (payload: { projectId: string; name: string; goal: string; startDate: string; endDate: string }) =>
     apiFetch<{ sprint: Sprint }>('/api/workspace/sprints', {
       method: 'POST',
@@ -220,6 +225,7 @@ export function useWorkspaceRealtime(enabled: boolean) {
                   tasks: prev.tasks.filter((t) => t.projectId !== projectId),
                   activities: prev.activities.filter((a) => a.projectId !== projectId),
                   agentRuns: prev.agentRuns.filter((r) => r.projectId !== projectId),
+                  reviews: prev.reviews.filter((r) => r.projectId !== projectId),
                   velocityByProject,
                 };
               }
@@ -238,6 +244,8 @@ export function useWorkspaceRealtime(enabled: boolean) {
                 return {
                   ...prev,
                   tasks: prev.tasks.filter((t) => t.id !== msg.payload.taskId),
+                  // Reviews are deleted with their ticket (ON DELETE CASCADE).
+                  reviews: prev.reviews.filter((r) => r.taskId !== msg.payload.taskId),
                   velocityByProject: withVelocity(msg.payload.projectId, msg.payload.velocity),
                 };
               case 'sprint:created': {
@@ -271,6 +279,16 @@ export function useWorkspaceRealtime(enabled: boolean) {
                 return {
                   ...prev,
                   agentRuns: [msg.payload, ...prev.agentRuns].slice(0, 2000),
+                };
+              }
+              case 'review:recorded':
+              case 'review:updated': {
+                const others = prev.reviews.filter((r) => r.id !== msg.payload.id);
+                return {
+                  ...prev,
+                  reviews: [msg.payload, ...others]
+                    .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+                    .slice(0, 1000),
                 };
               }
               case 'tokens:updated':

@@ -20,7 +20,7 @@ const status = z
   .enum(TASK_STATUS_IDS)
   .describe(
     'Workflow status: ' +
-      TASK_STATUSES.map((s) => `${s.id} (${s.description} Next: ${s.handledBy})`).join('; ')
+      TASK_STATUSES.map((s) => `${s.id} (${s.description} Next: ${s.handledBy}.${s.sentBack ? ` Back: ${s.sentBack}` : ''})`).join('; ')
   );
 
 const labelGuide = LABEL_GROUPS.map(
@@ -55,7 +55,29 @@ const taskFields = {
   repoBranch: z.string().max(100).optional(),
   prUrl: z.union([z.string().url(), z.literal("")]).optional().describe("http(s) pull request URL; empty string clears it."),
   pipelineState: pipelineState.optional().describe('Set "queued" to hand the task to the local n8n runner.'),
+  foundIn: z
+    .string()
+    .max(64)
+    .nullable()
+    .optional()
+    .describe('Issue key of the ticket this bug was found in (e.g. a QC defect found on sprint-<N> after merge); null clears it.'),
 };
+
+const severity = z.enum(['low', 'medium', 'high', 'urgent']);
+const finding = z.object({
+  severity,
+  title: z.string().min(1).max(180).describe('One line: what is wrong.'),
+  detail: z.string().max(2000).optional().describe('Why it is wrong and what the fix should do.'),
+  file: z.string().max(300).optional().describe('Repo-relative path.'),
+  line: z.number().int().positive().optional(),
+  evidence: z.string().max(4000).optional().describe('Log excerpt, failing command, reproduction steps or link.'),
+  spinOff: z
+    .boolean()
+    .optional()
+    .describe(
+      'true: out of this ticket\'s scope, pre-existing, or a deferred low/medium issue. Creates its own backlog bug (label bug-police or qc-defect, linked "Found in") instead of blocking this ticket.'
+    ),
+});
 
 type Query = Record<string, string | number | boolean | string[] | undefined>;
 
@@ -67,7 +89,8 @@ export function createCadenceMcpServer(ctx: CadenceMcpContext): McpServer {
         'Cadence is a sprint board. Work is grouped in projects (key such as CAD); tasks have issue keys like CAD-12. ' +
         'Start with cadence_list_projects. Tasks without sprintId go to the backlog. ' +
         `Tasks move through ${TASK_STATUS_IDS.join(' -> ')}. ` +
-        'Use cadence_list_members for assignee ids, or pass agentCli to assign an agent CLI.',
+        'Use cadence_list_members for assignee ids, or pass agentCli to assign an agent CLI. ' +
+        'Bug Police and QC record their results with cadence_add_review, which moves the ticket; read them with cadence_list_reviews.',
     }
   );
 
@@ -289,6 +312,62 @@ export function createCadenceMcpServer(ctx: CadenceMcpContext): McpServer {
       annotations: readOnly,
     },
     (args) => run(() => api('GET', '/velocity', { query: args }))
+  );
+
+  // ---- Reviews (Bug Police audits, QC evidence) ----
+  server.registerTool(
+    'cadence_add_review',
+    {
+      title: 'Add review',
+      description:
+        'Record one Bug Police audit (kind audit) or QC run (kind qc) of a ticket\'s repoBranch, with its test evidence and findings. ' +
+        'The server applies it: audit sets audit-passed / audit-blocked; a fail sends the ticket from In Review or Ready to Merge back to In Progress ' +
+        '(the Dev runner gets the open findings); a QC pass on top of a passing audit moves it to Ready to Merge; a pass closes earlier open findings of that kind. ' +
+        'Do not set those labels or statuses yourself. A pass may not leave findings on the ticket; a fail needs at least one.',
+      inputSchema: {
+        idOrKey: z.string().min(1).describe('Issue key (e.g. CAD-12) or id.'),
+        kind: z.enum(['audit', 'qc']),
+        verdict: z.enum(['pass', 'fail']).describe('audit: pass = 0 urgent/high and no CONSTITUTION.md violation. qc: pass = full CI and every AC green.'),
+        commitSha: z.string().regex(/^[0-9a-f]{7,64}$/i).optional().describe('HEAD of repoBranch that was reviewed.'),
+        branch: z.string().max(100).optional().describe('Defaults to the ticket\'s repoBranch.'),
+        reviewer: z.string().max(60).optional().describe('Defaults to "Bug Police" (audit) or "QC EOD" (qc).'),
+        summary: z.string().max(1000).optional().describe('1-3 sentences.'),
+        evidence: z.string().max(8000).optional().describe('Markdown test evidence: commands run, CI result, AC checklist with pass/fail.'),
+        findings: z.array(finding).max(50).optional(),
+        agentCli: agentCli.optional(),
+      },
+      annotations: write,
+    },
+    ({ idOrKey, ...body }) => run(() => api('POST', `/tasks/${encodeURIComponent(idOrKey)}/reviews`, { body }))
+  );
+
+  server.registerTool(
+    'cadence_list_reviews',
+    {
+      title: 'List reviews',
+      description: 'Audit and QC reviews of a ticket, newest first, with their findings, plus the findings still open on it.',
+      inputSchema: { idOrKey: z.string().min(1) },
+      annotations: readOnly,
+    },
+    ({ idOrKey }) => run(() => api('GET', `/tasks/${encodeURIComponent(idOrKey)}/reviews`))
+  );
+
+  server.registerTool(
+    'cadence_update_finding',
+    {
+      title: 'Update finding',
+      description:
+        'Change one finding: state fixed (Dev fixed it on the branch), wont_fix, or open (reopen); or spinOff: true to move it into its own backlog bug. Add a short note.',
+      inputSchema: {
+        findingId: z.string().min(1).describe('Finding id (fnd-...), from cadence_list_reviews or the run prompt.'),
+        state: z.enum(['open', 'fixed', 'wont_fix']).optional(),
+        spinOff: z.boolean().optional(),
+        note: z.string().max(500).optional(),
+        agentCli: agentCli.optional(),
+      },
+      annotations: { ...write, idempotentHint: true },
+    },
+    ({ findingId, ...body }) => run(() => api('PATCH', `/findings/${encodeURIComponent(findingId)}`, { body }))
   );
 
   server.registerTool(

@@ -117,6 +117,25 @@ Labels are lowercase, at most 24 characters, at most 6 per task:
 
 The task editor groups these and warns about a missing or doubled lane; other labels are still allowed. `GET /api/v1/tasks?label=code-only&label=-epic` (and `cadence_list_tasks` with `label`) filters on them: a leading `-` excludes.
 
+## Reviews: audit, QC evidence and findings
+
+Bug Police and QC record each run as a **review** of the ticket's `repoBranch` (migration `0006`): kind `audit` or `qc`, verdict `pass` or `fail`, the commit reviewed, a summary, test evidence (Markdown: commands, CI output, AC checklist) and a list of findings (severity, title, `file:line`, detail, evidence). Reviews are append-only, so every round stays visible in the ticket's **Review** tab.
+
+`cadence_add_review` (or `POST /api/v1/tasks/:key/reviews`) applies the verdict, so the bots do not set these labels or statuses themselves:
+
+| Review | Effect on the ticket |
+| --- | --- |
+| audit pass | `audit-passed` on, `audit-blocked` off; earlier open audit findings become `fixed` |
+| audit fail | `audit-blocked` on; `in_review` / `ready_to_merge` → `in_progress` |
+| QC pass | earlier open QC findings `fixed`; `in_review` → `ready_to_merge` if the latest audit passed (and covers the same commit) |
+| QC fail | `audit-passed` off (the fix needs a new audit); `in_review` / `ready_to_merge` → `in_progress` |
+
+A pass may not leave findings on the ticket, and a fail needs at least one: that is what the Dev runner gets. Moving back to `in_progress` dispatches the ticket again like any other move, and the claim adds its open findings to the agent's prompt, most severe first, with their ids for `cadence_update_finding`.
+
+A finding stays on its ticket when it must be fixed on that branch before the merge. A finding that is out of scope, already there before, or a low/medium issue to defer, is sent with `spinOff: true`. The server then creates a `bug` in the backlog with the ticket's lane label and `bug-police` or `qc-defect`, linked back to the ticket ("Found in CAD-12"). The finding's **Spin off to Backlog** button in the Review tab does the same later. A defect found on `sprint-<N>` after merge is a new task with `foundIn` set.
+
+Agents are gated on the reviews: an API or MCP move from `in_review` to `ready_to_merge` needs a passing audit and QC. A move back from `in_review` or `ready_to_merge` needs open findings or the `merge-conflict` label. The dashboard user is not gated. Set `CADENCE_REVIEW_GATE=false` to turn the gate off.
+
 ## Dispatch trigger (dashboard → n8n)
 
 The workflow from **Agent & n8n Pipelines** starts with a **Webhook** trigger at `/webhook/cadence-dispatch`. Set `N8N_DISPATCH_WEBHOOK_URL` in `.env` to its production URL (n8n published on the host at 8010: `http://host.docker.internal:8010/webhook/cadence-dispatch`) and activate the workflow. The dashboard then calls it when a task assigned to an agent CLI (Codex CLI, Claude Code, Agy CLI):
@@ -200,6 +219,7 @@ Every tool calls the `/api/v1` API, so MCP writes are validated the same way, sh
 | `cadence_create_task`, `cadence_update_task`, `cadence_delete_task` | Create, change and delete tasks |
 | `cadence_list_sprints`, `cadence_create_sprint`, `cadence_update_sprint` | Plan, start and complete sprints |
 | `cadence_get_velocity` | Velocity and burndown of a project |
+| `cadence_add_review`, `cadence_list_reviews`, `cadence_update_finding` | Record audit / QC reviews with evidence and findings, read them, fix or spin off a finding |
 | `cadence_list_agent_runs` | Agent run usage: tokens, duration, outcome, cost |
 
 **Agent & n8n Pipelines → MCP Server Settings** shows ready-to-copy settings for Claude Code, Codex, Agy and n8n's MCP Client Tool node, with the right URL for where the client runs. They fill in a token you just created on that page.

@@ -1,24 +1,56 @@
-import type { AgentCliKind, Task } from './types.ts';
+import type { AgentCliKind, ReviewFinding, Task } from './types.ts';
+
+/** Room the open findings may take in the Dev runner's prompt. */
+const FINDINGS_PROMPT_BUDGET = 2400;
+const SEVERITY_ORDER = ['urgent', 'high', 'medium', 'low'] as const;
 
 function escapeDoubleQuotes(value: string): string {
   return value.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\$/g, '\\$').replace(/`/g, '\\`');
 }
 
-export function buildAgentPrompt(task: Task): string {
-  const clean = (text: string) =>
-    text
-      .replace(/[\r\n\t]+/g, ' ')
-      .replace(/[`$"\\]/g, "'")
-      .replace(/\s{2,}/g, ' ')
-      .trim();
+const cleanPromptText = (text: string) =>
+  text
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/[`$"\\]/g, "'")
+    .replace(/\s{2,}/g, ' ')
+    .trim();
 
+/**
+ * The Dev runner's prompt. A ticket sent back by Bug Police or QC carries its open findings,
+ * most severe first, so the run fixes those on the same branch before anything else.
+ */
+export function buildAgentPrompt(task: Task, openFindings: ReviewFinding[] = []): string {
+  const clean = cleanPromptText;
   const parts = [
     `Implement ${clean(task.key)}: ${clean(task.title)}.`,
     task.description ? `Requirements: ${clean(task.description)}` : '',
     task.repoBranch ? `Work on branch: ${clean(task.repoBranch)}.` : '',
+    findingsPrompt(openFindings),
     'Run tests and summarize modified files before reporting completion.',
   ].filter(Boolean);
   return parts.join(' ');
+}
+
+function findingsPrompt(findings: ReviewFinding[]): string {
+  if (findings.length === 0) return '';
+  const sorted = [...findings].sort((a, b) => SEVERITY_ORDER.indexOf(a.severity) - SEVERITY_ORDER.indexOf(b.severity));
+  const items: string[] = [];
+  let used = 0;
+  for (const [i, f] of sorted.entries()) {
+    const where = f.file ? ` (${f.file}${f.line ? `:${f.line}` : ''})` : '';
+    const item = `${cleanPromptText(`(${i + 1}) [${f.severity}] ${f.title}${where}: ${f.detail}`).slice(0, 480)} [finding ${f.id}]`;
+    if (used + item.length > FINDINGS_PROMPT_BUDGET) {
+      items.push(`(+${sorted.length - i} more: read them with cadence_list_reviews)`);
+      break;
+    }
+    items.push(item);
+    used += item.length;
+  }
+  return (
+    `This ticket came back from review with ${findings.length} open finding${findings.length === 1 ? '' : 's'}. ` +
+    `Fix them first, on the same branch, with a regression test each: ${items.join(' ')}. ` +
+    'After fixing one, mark it with cadence_update_finding (state fixed, a short note).'
+  );
 }
 
 export function buildCliCommand(agentCli: AgentCliKind, task: Task, baseUrl: string): string {

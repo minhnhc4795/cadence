@@ -13,6 +13,8 @@ export interface TaskStatusDef {
   /** Who picks it up from here. */
   handledBy: string;
   description: string;
+  /** The way back, when a review or merge sends a ticket out of this status. */
+  sentBack?: string;
 }
 
 export const TASK_STATUSES: readonly TaskStatusDef[] = [
@@ -43,6 +45,7 @@ export const TASK_STATUSES: readonly TaskStatusDef[] = [
     enteredBy: 'n8n runner (Dev)',
     handledBy: 'Bug Police (17:00) & QC (18:00)',
     description: 'TDD, ci.ps1 and repoBranch done; awaiting audit and QC on that branch.',
+    sentBack: 'A failing audit or QC review (cadence_add_review) returns it to in_progress with open findings.',
   },
   {
     id: 'ready_to_merge',
@@ -50,6 +53,7 @@ export const TASK_STATUSES: readonly TaskStatusDef[] = [
     enteredBy: 'QC EOD (18:00)',
     handledBy: 'Tech Lead (18:30)',
     description: 'Full CI and AC passed on repoBranch; awaiting merge plan and merge into sprint-<N>.',
+    sentBack: 'A failing review, or a merge-conflict label from the Tech Lead, returns it to in_progress.',
   },
   {
     id: 'ready_to_release',

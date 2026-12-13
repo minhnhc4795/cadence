@@ -504,6 +504,12 @@ export default function App() {
         sprints={projectData?.sprints ?? []}
         members={state?.members ?? []}
         runs={selectedTask && state ? state.agentRuns.filter((r) => r.taskId === selectedTask.id) : []}
+        reviews={selectedTask && state ? state.reviews.filter((r) => r.taskId === selectedTask.id) : []}
+        tasks={projectData?.tasks ?? []}
+        onUpdateFinding={async (findingId, action) => {
+          await workspaceApi.updateFinding(findingId, action);
+        }}
+        onOpenTask={setSelectedTaskId}
         onClose={() => setSelectedTaskId(null)}
         onSave={async (taskId, patch) => {
           await workspaceApi.updateTask(taskId, patch);
