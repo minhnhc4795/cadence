@@ -109,19 +109,25 @@ export function VelocityView({ velocity, members, darkMode }: VelocityViewProps)
             {active.completedPoints} / {active.totalPoints} pts
           </div>
           <div className="mt-1 font-mono text-xs tabular-nums text-emerald-700 dark:text-emerald-400">
-            {activeCompletion}% burned · {active.doneTasks}/{active.totalTasks} issues done
+            {activeCompletion}% burned · {active.doneTasks}/{active.totalTasks} issues delivered
+            {active.readyToClose ? ' · ready to close' : ''}
           </div>
         </div>
 
         <div className="p-5">
           <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
-            In Review / In Progress
+            Remaining in Sprint
           </div>
           <div className="mt-2 font-mono text-2xl font-semibold tabular-nums text-slate-900 dark:text-slate-100">
-            {active.inReviewPoints + active.inProgressPoints} pts
+            {active.remainingPoints} pts
           </div>
-          <div className="mt-1 font-mono text-xs tabular-nums text-slate-500 dark:text-slate-400">
-            {active.inReviewPoints} pts in review · {active.inProgressPoints} pts active
+          <div
+            className="mt-1 font-mono text-xs tabular-nums text-slate-500 dark:text-slate-400"
+            title="Ready · In Progress · In Review · Ready to Merge"
+          >
+            {active.pointsByStatus.ready} ready · {active.pointsByStatus.in_progress} active ·{' '}
+            {active.pointsByStatus.in_review} review · {active.pointsByStatus.ready_to_merge} merge · WIP{' '}
+            {active.wipTasks}
           </div>
         </div>
 

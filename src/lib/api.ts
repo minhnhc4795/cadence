@@ -48,12 +48,12 @@ export const workspaceApi = {
       body: JSON.stringify({ passcode }),
     }),
   getState: () => apiFetch<WorkspaceState>('/api/workspace/state'),
-  createProject: (payload: { key: string; name: string; description?: string }) =>
+  createProject: (payload: { key: string; name: string; description?: string; repoPath?: string }) =>
     apiFetch<{ project: Project }>('/api/workspace/projects', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  updateProject: (projectId: string, patch: { name?: string; description?: string }) =>
+  updateProject: (projectId: string, patch: { name?: string; description?: string; repoPath?: string }) =>
     apiFetch<{ project: Project }>(`/api/workspace/projects/${encodeURIComponent(projectId)}`, {
       method: 'PATCH',
       body: JSON.stringify(patch),

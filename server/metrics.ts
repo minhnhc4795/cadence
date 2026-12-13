@@ -1,4 +1,5 @@
-import type { BurndownPoint, Sprint, Task, TeamMember, VelocitySnapshot } from '../src/shared/types.ts';
+import type { BurndownPoint, Sprint, Task, TaskStatus, TeamMember, VelocitySnapshot } from '../src/shared/types.ts';
+import { REMAINING_STATUSES, TASK_STATUS_IDS, isDelivered, isSprintReadyToClose, isWip } from '../src/shared/workflow.ts';
 
 const sumPoints = (tasks: Task[]) => tasks.reduce((sum, t) => sum + t.storyPoints, 0);
 
@@ -10,7 +11,7 @@ export function hydrateSprints(sprints: Sprint[], tasks: Task[]): Sprint[] {
     return {
       ...sprint,
       committedPoints: sumPoints(sprintTasks),
-      completedPoints: sumPoints(sprintTasks.filter((t) => t.status === 'done')),
+      completedPoints: sumPoints(sprintTasks.filter((t) => isDelivered(t.status))),
     };
   });
 }
@@ -31,7 +32,7 @@ export function computeVelocity(rawSprints: Sprint[], tasks: Task[], members: Te
         agentCompleted = 0;
         humanCompleted = 0;
         for (const task of sprintTasks) {
-          if (task.status !== 'done') continue;
+          if (!isDelivered(task.status)) continue;
           const assignee = task.assigneeId ? memberMap.get(task.assigneeId) : undefined;
           if (assignee?.kind === 'agent') agentCompleted += task.storyPoints;
           else humanCompleted += task.storyPoints;
@@ -64,10 +65,13 @@ export function computeVelocity(rawSprints: Sprint[], tasks: Task[], members: Te
 
   const activeSprint = sprints.find((s) => s.status === 'active') ?? null;
   const activeTasks = activeSprint ? tasks.filter((t) => t.sprintId === activeSprint.id) : [];
-  const byStatus = (status: Task['status']) => sumPoints(activeTasks.filter((t) => t.status === status));
+  const pointsByStatus = Object.fromEntries(
+    TASK_STATUS_IDS.map((status) => [status, sumPoints(activeTasks.filter((t) => t.status === status))])
+  ) as Record<TaskStatus, number>;
 
   const totalPoints = sumPoints(activeTasks);
-  const completedPoints = byStatus('done');
+  const completedPoints = sumPoints(activeTasks.filter((t) => isDelivered(t.status)));
+  const remainingPoints = REMAINING_STATUSES.reduce((sum, s) => sum + pointsByStatus[s], 0);
   const remainingNow = Math.max(0, totalPoints - completedPoints);
   const totalDays = 10;
   const currentDayIndex = 5;
@@ -83,8 +87,8 @@ export function computeVelocity(rawSprints: Sprint[], tasks: Task[], members: Te
 
   const agentBreakdown = members.map((member) => {
     const memberTasks = tasks.filter((t) => t.assigneeId === member.id);
-    const done = memberTasks.filter((t) => t.status === 'done');
-    const active = memberTasks.filter((t) => t.status !== 'done' && t.sprintId !== null);
+    const done = memberTasks.filter((t) => isDelivered(t.status));
+    const active = memberTasks.filter((t) => !isDelivered(t.status) && t.sprintId !== null);
     return {
       id: member.id,
       name: member.name,
@@ -107,11 +111,12 @@ export function computeVelocity(rawSprints: Sprint[], tasks: Task[], members: Te
       sprintName: activeSprint?.name ?? 'No Active Sprint',
       totalPoints,
       completedPoints,
-      inReviewPoints: byStatus('in_review'),
-      inProgressPoints: byStatus('in_progress'),
-      todoPoints: byStatus('todo'),
+      remainingPoints,
+      pointsByStatus,
       totalTasks: activeTasks.length,
-      doneTasks: activeTasks.filter((t) => t.status === 'done').length,
+      doneTasks: activeTasks.filter((t) => isDelivered(t.status)).length,
+      wipTasks: activeTasks.filter(isWip).length,
+      readyToClose: isSprintReadyToClose(activeTasks),
       burndown,
     },
     agentBreakdown,

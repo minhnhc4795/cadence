@@ -23,6 +23,7 @@ env_file=/etc/cadence-agent.env
 : > "$env_file"
 for name in CADENCE_URL CADENCE_TOKEN CADENCE_WORKSPACE CODEX_ARGS CLAUDE_ARGS AGY_ARGS \
             CADENCE_LOCK_WAIT CADENCE_MCP_NAME CADENCE_ISOLATION CADENCE_RUNS_DIR CADENCE_KEEP_RUNS \
+            CADENCE_REPOS_DIR CADENCE_CARGO_TARGET_ROOT \
             OPENAI_API_KEY ANTHROPIC_API_KEY GEMINI_API_KEY; do
   if [ -n "${!name:-}" ]; then printf 'export %s=%q\n' "$name" "${!name}" >> "$env_file"; fi
 done
@@ -35,6 +36,9 @@ if [ -n "${GIT_USER_EMAIL:-}" ]; then git config --system user.email "$GIT_USER_
 # A fresh volume over /home/agent or the runs directory may be root-owned.
 chown agent:agent /home/agent
 mkdir -p "${CADENCE_RUNS_DIR:-/runs}" && chown agent:agent "${CADENCE_RUNS_DIR:-/runs}"
+if [ -n "${CADENCE_CARGO_TARGET_ROOT:-}" ]; then
+  mkdir -p "$CADENCE_CARGO_TARGET_ROOT" && chown agent:agent "$(dirname "$CADENCE_CARGO_TARGET_ROOT")" "$CADENCE_CARGO_TARGET_ROOT"
+fi
 
 # Point every agent CLI at the Cadence MCP server. Never fatal: sshd starts either way.
 if [ "${CADENCE_MCP:-true}" != "false" ]; then

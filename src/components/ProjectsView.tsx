@@ -1,6 +1,7 @@
 import { useMemo } from 'react';
 import { ArrowRight, FolderKanban, Pencil, Plus, Trash2 } from 'lucide-react';
 import type { Project, Sprint, Task, VelocitySnapshot } from '../shared/types.ts';
+import { isDelivered } from '../shared/workflow.ts';
 
 interface ProjectsViewProps {
   projects: Project[];
@@ -31,9 +32,9 @@ export function ProjectsView({
       const projectSprints = sprints.filter((s) => s.projectId === project.id);
       const projectTasks = tasks.filter((t) => t.projectId === project.id);
       byProject.set(project.id, {
-        open: projectTasks.filter((t) => t.status !== 'done').length,
-        done: projectTasks.filter((t) => t.status === 'done').length,
-        queued: projectTasks.filter((t) => t.pipelineState === 'queued' && t.status !== 'done').length,
+        open: projectTasks.filter((t) => !isDelivered(t.status)).length,
+        done: projectTasks.filter((t) => isDelivered(t.status)).length,
+        queued: projectTasks.filter((t) => t.pipelineState === 'queued' && !isDelivered(t.status)).length,
         activeSprint: projectSprints.find((s) => s.status === 'active') ?? null,
         sprintCount: projectSprints.length,
       });

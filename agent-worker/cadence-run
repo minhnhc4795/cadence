@@ -12,6 +12,9 @@
 #          the branch is pushed back to the workspace repo. Tasks run in parallel, CLIs included.
 #   shared Runs in the workspace itself, one task at a time (the old behaviour). Used as well for
 #          runs without a task key, and when the workspace is not a git repo with a commit.
+#
+# Repo: the workspace is the task's project repo when the project names one (Agent Repo Folder,
+# looked up in Cadence with CADENCE_TOKEN): CADENCE_REPOS_DIR/<folder>. Otherwise CADENCE_WORKSPACE.
 set -euo pipefail
 
 if [ -r /etc/cadence-agent.env ]; then . /etc/cadence-agent.env; fi
@@ -34,6 +37,55 @@ if [ -z "${prompt//[[:space:]]/}" ]; then
   echo "cadence-run: empty prompt" >&2
   exit 64
 fi
+
+# Progress goes to stderr: stdout is the agent's answer, which n8n reports as the summary.
+log() { echo "cadence-run: $*" >&2; }
+
+# ---- Which repo: the task's project may name its own folder under CADENCE_REPOS_DIR ----
+repos_dir="${CADENCE_REPOS_DIR:-/repos}"
+if [ -n "$task_key" ] && [ -n "${CADENCE_TOKEN:-}" ]; then
+  # A run for a project with its own repo must never fall back to another repo, so a failed
+  # lookup stops the run.
+  if ! task_json="$(curl -fsS --max-time 15 -H "Authorization: Bearer $CADENCE_TOKEN" \
+        "${CADENCE_URL:-http://cadence-dashboard:3000}/api/v1/tasks/$task_key")"; then
+    log "could not look up $task_key in Cadence at ${CADENCE_URL:-http://cadence-dashboard:3000}"
+    exit 69
+  fi
+  repo_path="$(jq -r '.project.repoPath // ""' <<< "$task_json")"
+  if [ -n "$repo_path" ]; then
+    if [[ ! "$repo_path" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9][A-Za-z0-9._-]*)*$ ]]; then
+      log "invalid repo folder '$repo_path' for $task_key"
+      exit 64
+    fi
+    workspace="$repos_dir/$repo_path"
+    if [ ! -d "$workspace" ]; then
+      log "repo folder $workspace does not exist (AGENT_REPOS on the host must contain '$repo_path')"
+      exit 66
+    fi
+  fi
+elif [ -n "$task_key" ]; then
+  log "CADENCE_TOKEN is not set: project repo folders are ignored, using $workspace"
+fi
+
+# ---- Toolchains (SSH sessions do not inherit the image's ENV) ----
+if [ -d /usr/local/cargo/bin ]; then
+  export RUSTUP_HOME=/usr/local/rustup CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+  export PATH="/usr/local/cargo/bin:$PATH"
+  # One build directory per repo, kept across runs: a fresh clone does not compile from scratch.
+  if [ -n "${CADENCE_CARGO_TARGET_ROOT:-}" ]; then
+    export CARGO_TARGET_DIR="$CADENCE_CARGO_TARGET_ROOT/$(basename "$workspace")"
+  fi
+fi
+
+# Tell the agent what this worker can and cannot run, so it verifies its work the right way.
+env_note="Agent worker environment: a Linux container. There is no Docker and no PowerShell here, so skip steps that need them (docker build/run/compose, .ps1 scripts) and say so in your summary."
+if command -v cargo > /dev/null; then
+  env_note+=" Rust is installed (cargo, clippy, rustfmt); CARGO_TARGET_DIR is preset, keep it."
+fi
+if git -C "$workspace" cat-file -e HEAD:scripts/ci.sh 2> /dev/null; then
+  env_note+=" Instead of scripts/ci.ps1, run the repo's CI stages directly from the repo root: CI_SRC=\"\$PWD\" bash scripts/ci.sh (stages: test-gate json docs fmt clippy test; pass some to run only those)."
+fi
+prompt+=$'\n\n'"$env_note"
 
 read -ra codex_args <<< "${CODEX_ARGS:---sandbox workspace-write --skip-git-repo-check}"
 read -ra claude_args <<< "${CLAUDE_ARGS:---allowedTools Bash,Edit,Read,Write,mcp__cadence}"
@@ -59,6 +111,18 @@ if ! command -v "${cmd[0]}" > /dev/null; then
   echo "cadence-run: '${cmd[0]}' is not installed in the agent worker" >&2
   exit 127
 fi
+
+# The value of -m/--model in a CLI's argument list, if any.
+arg_model() {
+  local prev=""
+  for arg in "$@"; do
+    case "$arg" in
+      --model=*) printf '%s' "${arg#--model=}"; return ;;
+    esac
+    if [ "$prev" = "--model" ] || [ "$prev" = "-m" ]; then printf '%s' "$arg"; return; fi
+    prev="$arg"
+  done
+}
 
 # Prints the agent's answer, then CADENCE_USAGE=<json>. Fields a CLI does not report are left
 # out, never set to 0. Unparseable output (a CLI error in plain text) is passed through as is.
@@ -102,7 +166,20 @@ report_run() {
             reasoningTokens: ($turns | map(.reasoning_output_tokens // 0) | add),
             numTurns: ($turns | length)
           } | .totalTokens = .inputTokens + .outputTokens end' "$out_file" 2> /dev/null)" || usage=""
-      model="$(sed -n 's/^model *= *"\(.*\)"/\1/p' "$HOME/.codex/config.toml" 2> /dev/null | head -n 1)"
+      # Model: an explicit -m/--model, else what the session actually used (its rollout log
+      # records it per turn), else the default in config.toml.
+      model="$(arg_model "${codex_args[@]}")"
+      if [ -z "$model" ]; then
+        local thread_id session_file
+        thread_id="$(jq -Rrn '[inputs | fromjson? | select(.type == "thread.started") | .thread_id] | first // empty' "$out_file" 2> /dev/null)" || thread_id=""
+        if [[ "$thread_id" =~ ^[A-Za-z0-9-]{8,64}$ ]]; then
+          session_file="$(find "$HOME/.codex/sessions" -name "rollout-*-$thread_id.jsonl" -print -quit 2> /dev/null)"
+          if [ -n "$session_file" ]; then
+            model="$(jq -rn '[inputs | select(.type == "turn_context") | .payload.model | select(type == "string" and . != "")] | last // empty' "$session_file" 2> /dev/null)" || model=""
+          fi
+        fi
+      fi
+      [ -n "$model" ] || model="$(sed -n 's/^model *= *"\(.*\)"/\1/p' "$HOME/.codex/config.toml" 2> /dev/null | head -n 1)"
       ;;
     agy)
       text="$(jq -r '.response // empty' "$out_file" 2> /dev/null)" || text=""
@@ -119,6 +196,20 @@ report_run() {
           }
         | .totalTokens = (if .inputTokens != null and .outputTokens != null then .inputTokens + .outputTokens else null end)' \
         "$out_file" 2> /dev/null)" || usage=""
+      # agy's JSON has no model; its conversation transcript names the model of every step.
+      # Take an explicit --model, else the model most steps used.
+      model="$(arg_model "${agy_args[@]}")"
+      if [ -z "$model" ]; then
+        local conversation_id transcript
+        conversation_id="$(jq -r '.conversation_id // empty' "$out_file" 2> /dev/null)" || conversation_id=""
+        if [[ "$conversation_id" =~ ^[A-Za-z0-9-]{8,64}$ ]]; then
+          transcript="$HOME/.gemini/antigravity-cli/brain/$conversation_id/.system_generated/logs/transcript.jsonl"
+          if [ -f "$transcript" ]; then
+            model="$(jq -Rrn '[inputs | fromjson? | .model? | select(type == "string" and . != "")]
+              | group_by(.) | max_by(length) | first // empty' "$transcript" 2> /dev/null)" || model=""
+          fi
+        fi
+      fi
       ;;
   esac
   if [ -z "${text//[[:space:]]/}" ]; then text="$(cat "$out_file")"; fi
@@ -180,9 +271,6 @@ if ! flock -w "$lock_wait" 9; then
   exit 75
 fi
 
-# Progress goes to stderr: stdout is the agent's answer, which n8n reports as the summary.
-log() { echo "cadence-run: $*" >&2; }
-
 # A clone left by an earlier run (failed, or kept) is reused, so its uncommitted work survives.
 if [ ! -d "$run_dir/.git" ]; then
   rm -rf "$run_dir"
@@ -199,7 +287,7 @@ else
   git checkout --quiet -b "$branch" "$(git -C "$workspace" rev-parse HEAD)" >&2
 fi
 
-log "$task_key -> $agent in $run_dir on $branch"
+log "$task_key -> $agent in $run_dir on $branch (repo $workspace)"
 run_agent
 code=$run_code
 

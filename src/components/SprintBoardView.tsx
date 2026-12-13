@@ -1,6 +1,8 @@
 import { useMemo, useState } from 'react';
 import { ArrowRight, Play, Plus, Search } from 'lucide-react';
 import type { Sprint, Task, TaskPriority, TaskStatus, TeamMember } from '../shared/types.ts';
+import { STATUS_LABELS, TASK_STATUSES, isDelivered, isSprintReadyToClose, isWip, nextStatus } from '../shared/workflow.ts';
+import { LabelChips } from './LabelPicker.tsx';
 import { MemberAvatar } from './MemberAvatar.tsx';
 
 interface SprintBoardViewProps {
@@ -13,12 +15,7 @@ interface SprintBoardViewProps {
   onOpenCreateTask: (defaultSprintId: string | null, defaultStatus?: TaskStatus) => void;
 }
 
-const COLUMNS: { id: TaskStatus; label: string; nextStatus?: TaskStatus }[] = [
-  { id: 'todo', label: 'To Do', nextStatus: 'in_progress' },
-  { id: 'in_progress', label: 'In Progress', nextStatus: 'in_review' },
-  { id: 'in_review', label: 'In Review', nextStatus: 'done' },
-  { id: 'done', label: 'Done' },
-];
+const COLUMNS = TASK_STATUSES.map((s) => ({ ...s, nextStatus: nextStatus(s.id) }));
 
 const PRIORITY_TEXT: Record<TaskPriority, { label: string; className: string }> = {
   urgent: { label: 'Urgent', className: 'text-red-600 dark:text-red-400 font-medium' },
@@ -87,9 +84,11 @@ export function SprintBoardView({
 
   const totalPoints = sprintTasks.reduce((s, t) => s + t.storyPoints, 0);
   const donePoints = sprintTasks
-    .filter((t) => t.status === 'done')
+    .filter((t) => isDelivered(t.status))
     .reduce((s, t) => s + t.storyPoints, 0);
   const completionPct = totalPoints > 0 ? Math.round((donePoints / totalPoints) * 100) : 0;
+  const wipCount = sprintTasks.filter(isWip).length;
+  const readyToClose = isSprintReadyToClose(sprintTasks);
 
   async function handleDrop(status: TaskStatus) {
     setDragOverCol(null);
@@ -131,9 +130,19 @@ export function SprintBoardView({
               {activeSprint.startDate} to {activeSprint.endDate}
             </span>
             <span aria-hidden="true">·</span>
-            <span className="font-mono tabular-nums">
-              {donePoints}/{totalPoints} pts ({completionPct}%)
+            <span className="font-mono tabular-nums" title="Delivered: Ready to Release + Done">
+              {donePoints}/{totalPoints} pts delivered ({completionPct}%)
             </span>
+            <span aria-hidden="true">·</span>
+            <span className="font-mono tabular-nums" title="In Progress, or an agent run queued, claimed or running">
+              WIP {wipCount}
+            </span>
+            {readyToClose && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="font-medium text-emerald-700 dark:text-emerald-400">Ready to close</span>
+              </>
+            )}
           </div>
           <h1 className="mt-1 text-2xl font-bold tracking-tight text-slate-900 dark:text-slate-100">
             {activeSprint.name}
@@ -207,8 +216,8 @@ export function SprintBoardView({
         </div>
       </div>
 
-      {/* 4-Column Kanban Board */}
-      <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-4">
+      {/* Kanban board: one column per workflow status, scrolls sideways */}
+      <div className="-mx-1 flex gap-3 overflow-x-auto px-1 pb-3">
         {COLUMNS.map((col) => {
           const colTasks = filteredTasks.filter((t) => t.status === col.id);
           const colPoints = colTasks.reduce((sum, t) => sum + t.storyPoints, 0);
@@ -224,21 +233,24 @@ export function SprintBoardView({
               onDragLeave={() => setDragOverCol((prev) => (prev === col.id ? null : prev))}
               onDrop={() => handleDrop(col.id)}
               aria-label={`${col.label} column`}
-              className={`flex min-h-[420px] flex-col rounded-lg border p-3 transition-colors ${
+              className={`flex min-h-[420px] w-72 shrink-0 flex-col rounded-lg border p-3 transition-colors ${
                 isOver
                   ? 'border-blue-500 bg-blue-50/40 dark:border-blue-500 dark:bg-blue-950/20'
                   : 'border-slate-200/80 bg-slate-100/60 dark:border-slate-800 dark:bg-slate-900/50'
               }`}
             >
               {/* Column Header */}
-              <div className="mb-3 flex items-center justify-between px-1">
-                <div className="flex items-center gap-2">
-                  <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                    {col.label}
-                  </h2>
-                  <span className="font-mono text-xs tabular-nums text-slate-500 dark:text-slate-400">
-                    {colTasks.length} · {colPoints} pts
-                  </span>
+              <div className="mb-3 flex items-start justify-between px-1">
+                <div className="min-w-0" title={col.description}>
+                  <div className="flex items-center gap-2">
+                    <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                      {col.label}
+                    </h2>
+                    <span className="font-mono text-xs tabular-nums text-slate-500 dark:text-slate-400">
+                      {colTasks.length} · {colPoints} pts
+                    </span>
+                  </div>
+                  <p className="truncate text-[11px] text-slate-500 dark:text-slate-400">→ {col.handledBy}</p>
                 </div>
                 <button
                   type="button"
@@ -264,7 +276,7 @@ export function SprintBoardView({
                     const isBusy = busyTaskId === task.id;
                     const canQueue =
                       assignee?.kind === 'agent' &&
-                      task.status !== 'done' &&
+                      !isDelivered(task.status) &&
                       task.pipelineState !== 'queued' &&
                       task.pipelineState !== 'running';
 
@@ -300,6 +312,8 @@ export function SprintBoardView({
                         <h3 className="mt-2 text-sm font-medium leading-snug text-slate-900 dark:text-slate-100">
                           {task.title}
                         </h3>
+
+                        <LabelChips labels={task.labels} className="mt-2" />
 
                         {/* Optional agent pipeline state / branch line */}
                         {(pipeInfo || task.repoBranch) && (
@@ -364,7 +378,7 @@ export function SprintBoardView({
                                     setBusyTaskId(null);
                                   }
                                 }}
-                                title={`Advance to ${col.nextStatus.replace('_', ' ')}`}
+                                title={`Advance to ${STATUS_LABELS[col.nextStatus]}`}
                                 className="inline-flex h-7 w-7 items-center justify-center rounded text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-800 dark:hover:bg-slate-800 dark:hover:text-slate-100"
                               >
                                 <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />

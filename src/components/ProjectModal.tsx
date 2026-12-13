@@ -7,10 +7,16 @@ interface ProjectModalProps {
   project?: Project | null;
   existingKeys: string[];
   onClose: () => void;
-  onSubmit: (payload: { key: string; name: string; description: string }) => Promise<void>;
+  onSubmit: (payload: { key: string; name: string; description: string; repoPath: string }) => Promise<void>;
 }
 
 const KEY_PATTERN = /^[A-Z][A-Z0-9]{1,9}$/;
+// Mirrors the server: a folder under the agent worker's repos root, no `..` or absolute paths.
+const REPO_PATH_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*(\/[A-Za-z0-9][A-Za-z0-9._-]*)*$/;
+
+function normalizeRepoPath(value: string): string {
+  return value.trim().replace(/\\/g, '/').replace(/\/+$/, '');
+}
 
 /** First letters of the words in a name, e.g. "Mobile Checkout App" -> "MCA". */
 function suggestKey(name: string): string {
@@ -25,20 +31,28 @@ export function ProjectModal({ project, existingKeys, onClose, onSubmit }: Proje
   const [key, setKey] = useState(project?.key ?? '');
   const [keyTouched, setKeyTouched] = useState(editing);
   const [description, setDescription] = useState(project?.description ?? '');
+  const [repoPath, setRepoPath] = useState(project?.repoPath ?? '');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const effectiveKey = keyTouched ? key : suggestKey(name);
   const keyTaken = !editing && existingKeys.includes(effectiveKey);
   const keyValid = KEY_PATTERN.test(effectiveKey);
+  const normalizedRepoPath = normalizeRepoPath(repoPath);
+  const repoPathValid = normalizedRepoPath === '' || REPO_PATH_PATTERN.test(normalizedRepoPath);
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
-    if (!name.trim() || !keyValid || keyTaken) return;
+    if (!name.trim() || !keyValid || keyTaken || !repoPathValid) return;
     setSubmitting(true);
     setError(null);
     try {
-      await onSubmit({ key: effectiveKey, name: name.trim(), description: description.trim() });
+      await onSubmit({
+        key: effectiveKey,
+        name: name.trim(),
+        description: description.trim(),
+        repoPath: normalizedRepoPath,
+      });
       onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not save the project.');
@@ -136,6 +150,34 @@ export function ProjectModal({ project, existingKeys, onClose, onSubmit }: Proje
             />
           </div>
 
+          <div>
+            <label htmlFor="project-repo" className="block text-xs font-medium text-slate-600 dark:text-slate-400">
+              Agent Repo Folder
+            </label>
+            <input
+              id="project-repo"
+              type="text"
+              maxLength={200}
+              spellCheck={false}
+              value={repoPath}
+              onChange={(e) => setRepoPath(e.target.value)}
+              placeholder="e.g. audiobook-pipeline"
+              aria-invalid={!repoPathValid}
+              aria-describedby="project-repo-help"
+              className={`${inputClass} font-mono`}
+            />
+            <p
+              id="project-repo-help"
+              className={`mt-1 text-xs ${repoPathValid ? 'text-slate-500 dark:text-slate-400' : 'text-red-600 dark:text-red-400'}`}
+            >
+              {repoPathValid
+                ? normalizedRepoPath
+                  ? `Agent runs clone /repos/${normalizedRepoPath} in the agent worker (AGENT_REPOS on the host).`
+                  : 'Empty: agent runs use the worker\'s default workspace (/workspace).'
+                : 'Use a folder under the repos root: letters, digits, . _ - and /, no .. or drive letters.'}
+            </p>
+          </div>
+
           {error && <p className="text-xs text-red-600 dark:text-red-400">{error}</p>}
 
           <div className="flex justify-end gap-2 border-t border-slate-200 pt-4 dark:border-slate-800">
@@ -148,7 +190,7 @@ export function ProjectModal({ project, existingKeys, onClose, onSubmit }: Proje
             </button>
             <button
               type="submit"
-              disabled={submitting || !name.trim() || !keyValid || keyTaken}
+              disabled={submitting || !name.trim() || !keyValid || keyTaken || !repoPathValid}
               className="rounded-md bg-blue-600 px-4 py-2 text-xs font-medium text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
             >
               {submitting ? 'Saving…' : editing ? 'Save Changes' : 'Create Project'}

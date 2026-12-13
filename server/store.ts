@@ -19,6 +19,7 @@ import type {
   WorkspaceState,
 } from '../src/shared/types.ts';
 import { computeVelocity, hydrateSprints } from './metrics.ts';
+import { DEFAULT_TASK_STATUS, isDelivered } from '../src/shared/workflow.ts';
 import { createSeedData } from './seed.ts';
 
 export type TokenScope = AgentCliKind | 'n8n' | 'all';
@@ -88,6 +89,7 @@ const toProject = (r: Row): Project => ({
   key: r.key,
   name: r.name,
   description: r.description ?? '',
+  repoPath: r.repo_path ?? '',
   createdAt: r.created_at,
 });
 
@@ -416,11 +418,11 @@ export class WorkspaceStore {
     return rows[0] ? toProject(rows[0]) : null;
   }
 
-  public async createProject(input: { key: string; name: string; description: string }): Promise<Project> {
+  public async createProject(input: { key: string; name: string; description: string; repoPath: string }): Promise<Project> {
     const row = must(
       await this.db
         .from('projects')
-        .insert({ id: shortId('prj'), key: input.key, name: input.name, description: input.description })
+        .insert({ id: shortId('prj'), key: input.key, name: input.name, description: input.description, repo_path: input.repoPath })
         .select('*')
         .single(),
       `Project key ${input.key}`
@@ -428,10 +430,11 @@ export class WorkspaceStore {
     return toProject(row);
   }
 
-  public async updateProject(id: string, patch: { name?: string; description?: string }): Promise<Project | null> {
+  public async updateProject(id: string, patch: { name?: string; description?: string; repoPath?: string }): Promise<Project | null> {
     const row: Row = {};
     if (patch.name !== undefined) row.name = patch.name;
     if (patch.description !== undefined) row.description = patch.description;
+    if (patch.repoPath !== undefined) row.repo_path = patch.repoPath;
     if (Object.keys(row).length === 0) return this.findProject(id);
     const rows = must(await this.db.from('projects').update(row).eq('id', id).select('*'), 'Update project');
     return rows[0] ? toProject(rows[0]) : null;
@@ -525,7 +528,7 @@ export class WorkspaceStore {
     const num = must(await this.db.rpc('cadence_next_issue_number', { p_project_id: projectId }), 'Reserve issue number');
 
     const nowIso = new Date().toISOString();
-    const status: TaskStatus = input.status ?? 'todo';
+    const status: TaskStatus = input.status ?? DEFAULT_TASK_STATUS;
     const task: Task = {
       id: shortId('tsk'),
       projectId,
@@ -545,7 +548,7 @@ export class WorkspaceStore {
       ...(input.lastAgentRun ? { lastAgentRun: input.lastAgentRun } : {}),
       createdAt: nowIso,
       updatedAt: nowIso,
-      completedAt: status === 'done' ? nowIso : null,
+      completedAt: isDelivered(status) ? nowIso : null,
     };
     const row = must(await this.db.from('tasks').insert(fromTask(task)).select('*').single(), 'Create task');
     return toTask(row);
@@ -556,7 +559,12 @@ export class WorkspaceStore {
     const nowIso = new Date().toISOString();
     row.updated_at = nowIso;
     if (patch.status !== undefined) {
-      row.completed_at = patch.status === 'done' ? (previous?.status === 'done' ? previous.completedAt : nowIso) : null;
+      // completedAt marks delivery (ready_to_release or done); moving between those keeps it.
+      row.completed_at = isDelivered(patch.status)
+        ? previous && isDelivered(previous.status)
+          ? previous.completedAt
+          : nowIso
+        : null;
     }
     const rows = must(await this.db.from('tasks').update(row).eq('id', id).select('*'), 'Update task');
     return rows[0] ? toTask(rows[0]) : null;
@@ -624,7 +632,7 @@ export class WorkspaceStore {
     return toSprint(row);
   }
 
-  public async updateSprint(sprintId: string, patch: SprintPatch): Promise<{ sprint: Sprint; rolledTasks: Task[] } | null> {
+  public async updateSprint(sprintId: string, patch: SprintPatch): Promise<{ sprint: Sprint; rolledTasks: Task[]; releasedTasks: Task[] } | null> {
     const sprint = await this.getSprint(sprintId);
     if (!sprint) return null;
 
@@ -635,6 +643,7 @@ export class WorkspaceStore {
     if (patch.endDate !== undefined) row.end_date = patch.endDate;
 
     let rolledTasks: Task[] = [];
+    let releasedTasks: Task[] = [];
     if (patch.status && patch.status !== sprint.status) {
       row.status = patch.status;
       if (patch.status === 'active') {
@@ -649,8 +658,22 @@ export class WorkspaceStore {
           'Close active sprint'
         );
       } else if (patch.status === 'completed') {
-        // Freeze metrics, then move unfinished work back to the backlog.
-        const sprintTasks: Task[] = must(await this.db.from('tasks').select('*').eq('sprint_id', sprint.id), 'Load sprint tasks').map(toTask);
+        // Sprint closeout: work merged into sprint-<N> is released (ready_to_release -> done),
+        // metrics are frozen, and unfinished work moves back to the backlog.
+        let sprintTasks: Task[] = must(await this.db.from('tasks').select('*').eq('sprint_id', sprint.id), 'Load sprint tasks').map(toTask);
+        const releaseIds = sprintTasks.filter((t) => t.status === 'ready_to_release').map((t) => t.id);
+        if (releaseIds.length > 0) {
+          releasedTasks = must(
+            await this.db
+              .from('tasks')
+              .update({ status: 'done', updated_at: new Date().toISOString() })
+              .in('id', releaseIds)
+              .select('*'),
+            'Release tasks'
+          ).map(toTask);
+          const byId = new Map(releasedTasks.map((t) => [t.id, t]));
+          sprintTasks = sprintTasks.map((t) => byId.get(t.id) ?? t);
+        }
         const done = sprintTasks.filter((t) => t.status === 'done');
         const agentPoints = done
           .filter((t) => this.getMemberById(t.assigneeId)?.kind === 'agent')
@@ -678,7 +701,7 @@ export class WorkspaceStore {
       must(await this.db.from('sprints').update(row).eq('id', sprint.id), 'Update sprint');
     }
     const hydrated = (await this.listSprints(sprint.projectId)).find((s) => s.id === sprint.id) ?? sprint;
-    return { sprint: hydrated, rolledTasks };
+    return { sprint: hydrated, rolledTasks, releasedTasks };
   }
 
   // ---- Activity ----

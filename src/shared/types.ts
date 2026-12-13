@@ -1,4 +1,12 @@
-export type TaskStatus = 'todo' | 'in_progress' | 'in_review' | 'done';
+/** The seven workflow statuses, in order. Labels, owners and rules live in ./workflow.ts. */
+export type TaskStatus =
+  | 'backlog'
+  | 'ready'
+  | 'in_progress'
+  | 'in_review'
+  | 'ready_to_merge'
+  | 'ready_to_release'
+  | 'done';
 export type TaskPriority = 'low' | 'medium' | 'high' | 'urgent';
 export type TaskType = 'story' | 'bug' | 'task' | 'chore';
 export type AgentCliKind = 'codex' | 'claude-code' | 'agy';
@@ -11,6 +19,8 @@ export interface Project {
   key: string;
   name: string;
   description: string;
+  /** Repo folder under the agent worker's repos root (e.g. `audiobook-pipeline`); empty = the worker's default workspace. */
+  repoPath: string;
   createdAt: string;
 }
 
@@ -165,12 +175,18 @@ export interface VelocitySnapshot {
     sprintId: string | null;
     sprintName: string;
     totalPoints: number;
+    /** Points delivered: ready_to_release + done. */
     completedPoints: number;
-    inReviewPoints: number;
-    inProgressPoints: number;
-    todoPoints: number;
+    /** Points still to do: ready, in_progress, in_review, ready_to_merge. */
+    remainingPoints: number;
+    pointsByStatus: Record<TaskStatus, number>;
     totalTasks: number;
+    /** Tickets in ready_to_release or done. */
     doneTasks: number;
+    /** Tickets in progress or with an agent run queued, claimed or running. */
+    wipTasks: number;
+    /** Every ticket is ready_to_release or done. */
+    readyToClose: boolean;
     burndown: BurndownPoint[];
   };
   agentBreakdown: AgentThroughputRow[];

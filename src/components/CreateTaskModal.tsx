@@ -8,6 +8,8 @@ import type {
   TaskType,
   TeamMember,
 } from '../shared/types.ts';
+import { TASK_STATUSES } from '../shared/workflow.ts';
+import { LabelPicker } from './LabelPicker.tsx';
 
 interface CreateTaskModalProps {
   open: boolean;
@@ -25,6 +27,7 @@ interface CreateTaskModalProps {
     storyPoints: number;
     sprintId: string | null;
     assigneeId: string | null;
+    labels: string[];
     repoBranch: string;
     pipelineState: PipelineState;
   }) => Promise<void>;
@@ -48,6 +51,7 @@ export function CreateTaskModal({
   const [sprintId, setSprintId] = useState<string>(defaultSprintId ?? '');
   const [assigneeId, setAssigneeId] = useState<string>('agent-agy');
   const [repoBranch, setRepoBranch] = useState('');
+  const [labels, setLabels] = useState<string[]>([]);
   const [queueImmediately, setQueueImmediately] = useState(false);
   const [submitting, setSubmitting] = useState(false);
 
@@ -69,12 +73,14 @@ export function CreateTaskModal({
         storyPoints,
         sprintId: sprintId || null,
         assigneeId: assigneeId || null,
+        labels,
         repoBranch: repoBranch.trim(),
         pipelineState: queueImmediately && selectedMember?.kind === 'agent' ? 'queued' : 'idle',
       });
       setTitle('');
       setDescription('');
       setRepoBranch('');
+      setLabels([]);
       setQueueImmediately(false);
       onClose();
     } finally {
@@ -92,7 +98,7 @@ export function CreateTaskModal({
         aria-modal="true"
         aria-label="Create New Issue"
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-lg rounded-lg border border-slate-200 bg-white shadow-xl dark:border-slate-800 dark:bg-slate-900"
+        className="max-h-[92vh] w-full max-w-lg overflow-y-auto rounded-lg border border-slate-200 bg-white shadow-xl dark:border-slate-800 dark:bg-slate-900"
       >
         <div className="flex items-center justify-between border-b border-slate-200 px-6 py-4 dark:border-slate-800">
           <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
@@ -236,11 +242,19 @@ export function CreateTaskModal({
                 onChange={(e) => setStatus(e.target.value as TaskStatus)}
                 className="mt-1 w-full rounded-md border border-slate-200 bg-white px-2.5 py-2 text-xs text-slate-900 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
               >
-                <option value="todo">To Do</option>
-                <option value="in_progress">In Progress</option>
-                <option value="in_review">In Review</option>
-                <option value="done">Done</option>
+                {TASK_STATUSES.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.label}
+                  </option>
+                ))}
               </select>
+            </div>
+          </div>
+
+          <div>
+            <span className="block text-xs font-medium text-slate-600 dark:text-slate-400">Labels</span>
+            <div className="mt-1.5">
+              <LabelPicker value={labels} onChange={setLabels} />
             </div>
           </div>
 

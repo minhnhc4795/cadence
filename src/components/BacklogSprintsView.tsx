@@ -1,6 +1,8 @@
 import { useMemo, useState } from 'react';
 import { ChevronDown, ChevronRight, Play, Plus } from 'lucide-react';
 import type { Sprint, SprintStatus, Task, TaskStatus, TeamMember } from '../shared/types.ts';
+import { TASK_STATUSES, isDelivered, isSprintReadyToClose } from '../shared/workflow.ts';
+import { LabelChips } from './LabelPicker.tsx';
 import { MemberAvatar } from './MemberAvatar.tsx';
 
 interface BacklogSprintsViewProps {
@@ -28,12 +30,6 @@ interface BacklogSprintsViewProps {
   onOpenCreateTask: (defaultSprintId: string | null) => void;
 }
 
-const STATUS_LABELS: Record<TaskStatus, string> = {
-  todo: 'To Do',
-  in_progress: 'In Progress',
-  in_review: 'In Review',
-  done: 'Done',
-};
 
 const STORY_POINTS = [1, 2, 3, 5, 8, 13];
 
@@ -120,6 +116,7 @@ export function BacklogSprintsView({
           <span className="truncate font-medium text-slate-900 hover:text-blue-600 dark:text-slate-100 dark:hover:text-blue-400">
             {task.title}
           </span>
+          <LabelChips labels={task.labels} className="hidden shrink-0 flex-nowrap xl:flex" />
         </button>
 
         {/* Status */}
@@ -130,9 +127,9 @@ export function BacklogSprintsView({
             aria-label={`Status for ${task.key}`}
             className="w-full rounded border border-slate-200 bg-white px-2 py-1 text-xs text-slate-700 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
           >
-            {Object.entries(STATUS_LABELS).map(([val, lbl]) => (
-              <option key={val} value={val}>
-                {lbl}
+            {TASK_STATUSES.map((s) => (
+              <option key={s.id} value={s.id}>
+                {s.label}
               </option>
             ))}
           </select>
@@ -179,7 +176,7 @@ export function BacklogSprintsView({
 
         {/* Story Points + Queue Action */}
         <div className="col-span-12 flex items-center justify-end gap-2 lg:col-span-1">
-          {isAgent && task.status !== 'done' && task.pipelineState !== 'queued' && task.pipelineState !== 'running' && (
+          {isAgent && !isDelivered(task.status) && task.pipelineState !== 'queued' && task.pipelineState !== 'running' && (
             <button
               type="button"
               onClick={() => onUpdateTask(task.id, { pipelineState: 'queued' })}
@@ -319,8 +316,10 @@ export function BacklogSprintsView({
         const sprintTasks = tasks.filter((t) => t.sprintId === sprint.id);
         const isCollapsed = Boolean(collapsed[sprint.id]);
         const donePts = sprintTasks
-          .filter((t) => t.status === 'done')
+          .filter((t) => isDelivered(t.status))
           .reduce((s, t) => s + t.storyPoints, 0);
+        const readyToClose = isSprintReadyToClose(sprintTasks);
+        const notReady = sprintTasks.filter((t) => !isDelivered(t.status)).length;
         const totalPts = sprintTasks.reduce((s, t) => s + t.storyPoints, 0);
 
         return (
@@ -395,9 +394,18 @@ export function BacklogSprintsView({
                   <button
                     type="button"
                     onClick={() => onUpdateSprintStatus(sprint.id, 'completed')}
-                    className="whitespace-nowrap rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:hover:bg-slate-700"
+                    title={
+                      readyToClose
+                        ? 'Every issue is Ready to Release or Done. Completing releases them to Done.'
+                        : `${notReady} issue${notReady === 1 ? '' : 's'} not yet Ready to Release will move back to the backlog. Ready to Release issues move to Done.`
+                    }
+                    className={`whitespace-nowrap rounded-md px-3 py-1.5 text-xs font-medium ${
+                      readyToClose
+                        ? 'bg-emerald-600 text-white hover:bg-emerald-700'
+                        : 'border border-slate-300 bg-white text-slate-800 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:hover:bg-slate-700'
+                    }`}
                   >
-                    Complete Sprint
+                    {readyToClose ? 'Release & Close Sprint' : 'Complete Sprint'}
                   </button>
                 )}
               </div>

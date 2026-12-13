@@ -91,6 +91,32 @@ curl -X POST "$CADENCE/api/v1/pipeline/claim" -H "Authorization: Bearer $CADENCE
 - `pipeline/claim` without `project` takes queued work from every project. It hands out the oldest queued task first, and concurrent runners never receive the same task.
 - `pipeline/claim` with `taskId` (an id or key) claims that task unless a runner already holds it (`claimed` or `running`).
 
+## Workflow statuses and labels
+
+A task moves through seven statuses, one per hand-off. The list, its owners and the label catalogue live in `src/shared/workflow.ts`; the REST API, the MCP schema and the board all read it.
+
+| Status | Moved in by | Picked up by | Meaning |
+| --- | --- | --- | --- |
+| `backlog` | PO / SecOps / Bug Police / QC | BA (09:30) | New, no TDD acceptance criteria yet |
+| `ready` | BA (09:30) | SM (10:00) | Target files and TDD Red/Green/Refactor refined |
+| `in_progress` | SM (10:00) → n8n runner | Dev (codex / agy) | In the active sprint, coding on `repoBranch` |
+| `in_review` | n8n runner | Bug Police (17:00), QC (18:00) | TDD and `ci.ps1` done; audit and QC on the branch |
+| `ready_to_merge` | QC EOD (18:00) | Tech Lead (18:30) | Full CI and AC passed on `repoBranch` |
+| `ready_to_release` | Tech Lead (18:30) | Human | Merged `--no-ff` into `sprint-<N>`, CI green |
+| `done` | Human (sprint closeout) | — | Released to `master`, sprint closed |
+
+- **WIP** is `in_progress`, or a task whose run is `queued`, `claimed` or `running`. **Remaining** is `ready` + `in_progress` + `in_review` + `ready_to_merge`. **Delivered** (completed points, velocity) is `ready_to_release` + `done`.
+- A sprint is ready to close when every task is `ready_to_release` or `done`. Completing a sprint moves its `ready_to_release` tasks to `done` and the unfinished ones back to the backlog.
+- The old `todo` status was renamed `backlog` (migration `0005`). The REST API still accepts `todo` as `backlog`.
+
+Labels are lowercase, at most 24 characters, at most 6 per task:
+
+- **Execution lane**, exactly one: `code-only` (auto-dispatch), `data-only`, `gpu-required`, `n8n-live`, `ops` (human lanes).
+- **Origin**, one or two: `feature`, `quality`, `tech-debt`, `bug-police`, `qc-defect`, `docker-sec`, `security`.
+- **Gate / blocker / SLA**, added and removed as the task moves: `epic`, `needs-split`, `audit-passed`, `audit-blocked`, `merge-conflict`, `sla-breach`.
+
+The task editor groups these and warns about a missing or doubled lane; other labels are still allowed. `GET /api/v1/tasks?label=code-only&label=-epic` (and `cadence_list_tasks` with `label`) filters on them: a leading `-` excludes.
+
 ## Dispatch trigger (dashboard → n8n)
 
 The workflow from **Agent & n8n Pipelines** starts with a **Webhook** trigger at `/webhook/cadence-dispatch`. Set `N8N_DISPATCH_WEBHOOK_URL` in `.env` to its production URL (n8n published on the host at 8010: `http://host.docker.internal:8010/webhook/cadence-dispatch`) and activate the workflow. The dashboard then calls it when a task assigned to an agent CLI (Codex CLI, Claude Code, Agy CLI):
@@ -99,7 +125,7 @@ The workflow from **Agent & n8n Pipelines** starts with a **Webhook** trigger at
 - is assigned to an agent CLI while already in such a status, or
 - is queued with **Queue for n8n** or created with *Queue immediately*.
 
-Cadence marks the task `queued` and posts `{ event: "task.dispatch", taskKey, agentCli, projectKey, status, ... }`, signed with `X-Signature-256` when `N8N_WEBHOOK_SECRET` is set. n8n answers at once, claims that task by key and runs it over SSH. If n8n cannot be reached, the task is marked `failed` and the activity feed says why; move it again to retry. Updates from n8n itself never dispatch.
+Cadence marks the task `queued` and posts `{ event: "task.dispatch", taskKey, agentCli, projectKey, status, ... }`, signed with `X-Signature-256` when `N8N_WEBHOOK_SECRET` is set. n8n answers at once, claims that task by key and runs it over SSH. If n8n cannot be reached, the task is marked `failed` and the activity feed says why; move it again to retry. Updates from n8n itself never dispatch. A status move does not dispatch a task in a human lane (`data-only`, `gpu-required`, `n8n-live`, `ops`) or labelled `epic` or `needs-split`; **Queue for n8n** still does.
 
 ## Agent worker (n8n over SSH)
 
@@ -124,7 +150,7 @@ n8n ──claim──► cadence-dashboard
    docker compose up -d --build
    ```
 
-   `config/` is ignored by git. Set `AGENT_WORKSPACE` in `agent-worker/.env` to work on another repo.
+   `config/` is ignored by git. Set `AGENT_WORKSPACE` in `agent-worker/.env` to change the default repo; projects can also name their own (see *One worker, several repos*).
 
 2. Log in to the CLIs once, as the `agent` user. The logins are kept on the `agent_home` volume:
 
@@ -145,6 +171,12 @@ ssh -i config/n8n_ed25519 -p 2222 agent@localhost
 printf %s 'Say hello' | base64 | ssh -i config/n8n_ed25519 -p 2222 agent@localhost cadence-run claude-code
 ```
 
+### One worker, several repos
+
+A project can name its own repo: **Agent Repo Folder** in the project form (`repoPath` in the API), a folder under `AGENT_REPOS` (default `../..`, the folder that holds this repo), which the worker mounts at `/repos`. For a task key, `cadence-run` asks Cadence for the task's project (with `CADENCE_TOKEN`) and clones `/repos/<folder>` instead of `/workspace`. If the lookup fails, the run stops (exit 69) rather than work on the wrong repo; if the folder is missing it exits 66. A project with no folder uses `/workspace`, as before. Every repo under `AGENT_REPOS` is visible to the agents, so point it at a folder that holds only repos they may work on.
+
+The image has a Rust toolchain (cargo, clippy, rustfmt, plus gcc, cmake and OpenSSL headers for native crates); set `RUST_TOOLCHAIN=none` to leave it out, or a version to pin it. Build output goes to `/cache/cargo-target/<repo>` on the `agent_cache` volume, so a fresh clone reuses earlier builds. The worker has no Docker and no PowerShell: `cadence-run` tells the agent so in its prompt and, when the repo has `scripts/ci.sh`, to run it directly with `CI_SRC="$PWD" bash scripts/ci.sh`.
+
 ## Usage telemetry
 
 Every agent run is recorded in the `agent_runs` table and shown in **Agent Usage** (per project), with totals in the task drawer:
@@ -164,7 +196,7 @@ Every tool calls the `/api/v1` API, so MCP writes are validated the same way, sh
 | --- | --- |
 | `cadence_list_projects`, `cadence_create_project` | List and create projects |
 | `cadence_list_members` | Member ids for `assigneeId` (humans and agent CLIs) |
-| `cadence_list_tasks`, `cadence_get_task` | Read tasks (filters: project, sprint, backlog, status, pipelineState, agentCli) |
+| `cadence_list_tasks`, `cadence_get_task` | Read tasks (filters: project, sprint, backlog, status, pipelineState, agentCli, label) |
 | `cadence_create_task`, `cadence_update_task`, `cadence_delete_task` | Create, change and delete tasks |
 | `cadence_list_sprints`, `cadence_create_sprint`, `cadence_update_sprint` | Plan, start and complete sprints |
 | `cadence_get_velocity` | Velocity and burndown of a project |

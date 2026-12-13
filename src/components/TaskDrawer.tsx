@@ -19,6 +19,8 @@ import type {
   TaskType,
   TeamMember,
 } from '../shared/types.ts';
+import { DEFAULT_TASK_STATUS, TASK_STATUSES } from '../shared/workflow.ts';
+import { LabelPicker } from './LabelPicker.tsx';
 
 interface TaskDrawerProps {
   task: Task | null;
@@ -40,6 +42,7 @@ interface TaskDrawerProps {
       assigneeId: string | null;
       repoBranch: string;
       prUrl: string;
+      labels: string[];
       pipelineState: PipelineState;
     }>
   ) => Promise<void>;
@@ -57,7 +60,7 @@ export function TaskDrawer({
 }: TaskDrawerProps) {
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
-  const [status, setStatus] = useState<TaskStatus>('todo');
+  const [status, setStatus] = useState<TaskStatus>(DEFAULT_TASK_STATUS);
   const [priority, setPriority] = useState<TaskPriority>('medium');
   const [type, setType] = useState<TaskType>('task');
   const [storyPoints, setStoryPoints] = useState(3);
@@ -65,6 +68,7 @@ export function TaskDrawer({
   const [assigneeId, setAssigneeId] = useState<string>('');
   const [repoBranch, setRepoBranch] = useState('');
   const [prUrl, setPrUrl] = useState('');
+  const [labels, setLabels] = useState<string[]>([]);
   const [pipelineState, setPipelineState] = useState<PipelineState>('idle');
 
   const [selectedCli, setSelectedCli] = useState<AgentCliKind>('agy');
@@ -84,6 +88,7 @@ export function TaskDrawer({
     setAssigneeId(task.assigneeId ?? '');
     setRepoBranch(task.repoBranch);
     setPrUrl(task.prUrl);
+    setLabels(task.labels);
     setPipelineState(task.pipelineState);
     setConfirmDelete(false);
 
@@ -112,6 +117,7 @@ export function TaskDrawer({
         assigneeId: assigneeId || null,
         repoBranch: repoBranch.trim(),
         prUrl: prUrl.trim(),
+        labels,
         pipelineState,
       });
       onClose();
@@ -198,6 +204,13 @@ export function TaskDrawer({
             />
           </div>
 
+          <div>
+            <span className="block text-xs font-medium text-slate-600 dark:text-slate-400">Labels</span>
+            <div className="mt-1.5">
+              <LabelPicker value={labels} onChange={setLabels} />
+            </div>
+          </div>
+
           <div className="grid grid-cols-2 gap-4 sm:grid-cols-3">
             <div>
               <label className="block text-xs font-medium text-slate-600 dark:text-slate-400">
@@ -208,11 +221,15 @@ export function TaskDrawer({
                 onChange={(e) => setStatus(e.target.value as TaskStatus)}
                 className="mt-1 w-full rounded-md border border-slate-200 bg-white px-2.5 py-2 text-xs text-slate-900 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
               >
-                <option value="todo">To Do</option>
-                <option value="in_progress">In Progress</option>
-                <option value="in_review">In Review</option>
-                <option value="done">Done</option>
+                {TASK_STATUSES.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.label}
+                  </option>
+                ))}
               </select>
+              <p className="mt-1 text-[11px] leading-snug text-slate-500 dark:text-slate-400">
+                Next: {TASK_STATUSES.find((s) => s.id === status)?.handledBy}
+              </p>
             </div>
 
             <div>

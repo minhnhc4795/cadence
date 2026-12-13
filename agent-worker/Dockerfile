@@ -9,8 +9,26 @@ ARG CLAUDE_CODE_VERSION=latest
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       openssh-server git curl ca-certificates jq ripgrep procps less util-linux \
+      build-essential cmake pkg-config libssl-dev \
  && rm -rf /var/lib/apt/lists/* \
  && rm -f /etc/ssh/ssh_host_*
+
+# Rust toolchain for repos that build with cargo (tests, clippy, rustfmt). The toolchain is
+# shared and read-only; each user's crate registry lives in its own CARGO_HOME (~/.cargo).
+# RUST_TOOLCHAIN=none leaves Rust out of the image.
+ARG RUST_TOOLCHAIN=stable
+ENV RUSTUP_HOME=/usr/local/rustup
+RUN if [ "$RUST_TOOLCHAIN" != "none" ]; then \
+      curl -fsSL https://sh.rustup.rs -o /tmp/rustup-init.sh \
+      && CARGO_HOME=/usr/local/cargo sh /tmp/rustup-init.sh -y --no-modify-path --profile minimal \
+           --default-toolchain "$RUST_TOOLCHAIN" --component clippy,rustfmt \
+      && rm -f /tmp/rustup-init.sh \
+      && chmod -R a+rX /usr/local/rustup /usr/local/cargo \
+      && /usr/local/cargo/bin/cargo --version; \
+    fi
+# SSH sessions do not inherit ENV: login shells pick the toolchain up from here.
+RUN printf '%s\n' 'export RUSTUP_HOME=/usr/local/rustup' \
+      '[ -d /usr/local/cargo/bin ] && export PATH="/usr/local/cargo/bin:$PATH"' > /etc/profile.d/rust.sh
 
 COPY --from=bun /usr/local/bin/bun /usr/local/bin/bun
 RUN ln -s /usr/local/bin/bun /usr/local/bin/bunx \

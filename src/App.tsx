@@ -24,6 +24,7 @@ import { TaskDrawer } from './components/TaskDrawer.tsx';
 import { VelocityView } from './components/VelocityView.tsx';
 import { setSessionToken, useWorkspaceRealtime, workspaceApi } from './lib/api.ts';
 import type { Project, Task, TaskStatus } from './shared/types.ts';
+import { DEFAULT_TASK_STATUS, isDelivered } from './shared/workflow.ts';
 
 type ViewId = 'projects' | 'board' | 'backlog' | 'velocity' | 'usage' | 'agents';
 
@@ -67,7 +68,7 @@ export default function App() {
     open: boolean;
     sprintId: string | null;
     status: TaskStatus;
-  }>({ open: false, sprintId: null, status: 'todo' });
+  }>({ open: false, sprintId: null, status: DEFAULT_TASK_STATUS });
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', darkMode);
@@ -135,7 +136,7 @@ export default function App() {
   );
 
   const queuedCount = useMemo(
-    () => projectData?.tasks.filter((t) => t.pipelineState === 'queued' && t.status !== 'done').length ?? 0,
+    () => projectData?.tasks.filter((t) => t.pipelineState === 'queued' && !isDelivered(t.status)).length ?? 0,
     [projectData]
   );
 
@@ -360,7 +361,7 @@ export default function App() {
                 setCreateModalState({
                   open: true,
                   sprintId: activeView === 'backlog' ? null : activeSprint?.id ?? null,
-                  status: 'todo',
+                  status: DEFAULT_TASK_STATUS,
                 })
               }
               className="inline-flex whitespace-nowrap shrink-0 items-center gap-1.5 rounded-lg bg-blue-600 px-4 py-2 text-xs font-medium text-white transition-colors hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
@@ -449,7 +450,7 @@ export default function App() {
                   onQueueForN8n={async (task: Task) => {
                     await workspaceApi.updateTask(task.id, { pipelineState: 'queued' });
                   }}
-                  onOpenCreateTask={(sprintId, status = 'todo') =>
+                  onOpenCreateTask={(sprintId, status = DEFAULT_TASK_STATUS) =>
                     setCreateModalState({ open: true, sprintId, status })
                   }
                 />
@@ -471,7 +472,7 @@ export default function App() {
                     await workspaceApi.updateSprint(sprintId, { status });
                   }}
                   onOpenCreateTask={(sprintId) =>
-                    setCreateModalState({ open: true, sprintId, status: 'todo' })
+                    setCreateModalState({ open: true, sprintId, status: DEFAULT_TASK_STATUS })
                   }
                 />
               )}
@@ -536,6 +537,7 @@ export default function App() {
               await workspaceApi.updateProject(projectModal.project.id, {
                 name: payload.name,
                 description: payload.description,
+                repoPath: payload.repoPath,
               });
             } else {
               const { project } = await workspaceApi.createProject(payload);

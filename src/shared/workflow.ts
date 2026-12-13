@@ -1,0 +1,193 @@
+import type { Task, TaskStatus } from './types.ts';
+
+/**
+ * The delivery workflow: seven statuses, one per hand-off between the automations
+ * (BA, SM, Dev runner, Bug Police, QC, Tech Lead) and the human release.
+ * Server validation, the MCP schema, the board columns and the pickers all read this list.
+ */
+export interface TaskStatusDef {
+  id: TaskStatus;
+  label: string;
+  /** Who moves a ticket into this status. */
+  enteredBy: string;
+  /** Who picks it up from here. */
+  handledBy: string;
+  description: string;
+}
+
+export const TASK_STATUSES: readonly TaskStatusDef[] = [
+  {
+    id: 'backlog',
+    label: 'Backlog',
+    enteredBy: 'PO / SecOps / Bug Police / QC',
+    handledBy: 'BA (09:30)',
+    description: 'New ticket, no TDD acceptance criteria yet.',
+  },
+  {
+    id: 'ready',
+    label: 'Ready',
+    enteredBy: 'BA (09:30)',
+    handledBy: 'SM (10:00)',
+    description: 'Target files and TDD Red/Green/Refactor refined; ready for a sprint.',
+  },
+  {
+    id: 'in_progress',
+    label: 'In Progress',
+    enteredBy: 'SM (10:00) → n8n runner',
+    handledBy: 'Dev (codex / agy)',
+    description: 'In the active sprint (queued → claimed → running), coding on repoBranch.',
+  },
+  {
+    id: 'in_review',
+    label: 'In Review',
+    enteredBy: 'n8n runner (Dev)',
+    handledBy: 'Bug Police (17:00) & QC (18:00)',
+    description: 'TDD, ci.ps1 and repoBranch done; awaiting audit and QC on that branch.',
+  },
+  {
+    id: 'ready_to_merge',
+    label: 'Ready to Merge',
+    enteredBy: 'QC EOD (18:00)',
+    handledBy: 'Tech Lead (18:30)',
+    description: 'Full CI and AC passed on repoBranch; awaiting merge plan and merge into sprint-<N>.',
+  },
+  {
+    id: 'ready_to_release',
+    label: 'Ready to Release',
+    enteredBy: 'Tech Lead (18:30)',
+    handledBy: 'Human (release)',
+    description: 'Merged --no-ff into sprint-<N> with ci.ps1 green; awaiting sprint-<N> → master.',
+  },
+  {
+    id: 'done',
+    label: 'Done',
+    enteredBy: 'Human (sprint closeout)',
+    handledBy: '(archive)',
+    description: 'Released to master and sprint closed.',
+  },
+];
+
+export const TASK_STATUS_IDS = TASK_STATUSES.map((s) => s.id) as [TaskStatus, ...TaskStatus[]];
+
+export const STATUS_LABELS = Object.fromEntries(TASK_STATUSES.map((s) => [s.id, s.label])) as Record<
+  TaskStatus,
+  string
+>;
+
+export const DEFAULT_TASK_STATUS: TaskStatus = 'backlog';
+
+export function isTaskStatus(value: unknown): value is TaskStatus {
+  return typeof value === 'string' && (TASK_STATUS_IDS as string[]).includes(value);
+}
+
+/** The status after this one in the workflow, or undefined for `done`. */
+export function nextStatus(status: TaskStatus): TaskStatus | undefined {
+  const i = TASK_STATUS_IDS.indexOf(status);
+  return i >= 0 ? TASK_STATUS_IDS[i + 1] : undefined;
+}
+
+/** Work still to do in a sprint. */
+export const REMAINING_STATUSES: readonly TaskStatus[] = ['ready', 'in_progress', 'in_review', 'ready_to_merge'];
+
+/**
+ * Sprint work counted as delivered: merged into sprint-<N> (ready_to_release) or released (done).
+ * A sprint is ready to close when every ticket is in one of these.
+ */
+export const DELIVERED_STATUSES: readonly TaskStatus[] = ['ready_to_release', 'done'];
+
+export const isDelivered = (status: TaskStatus) => DELIVERED_STATUSES.includes(status);
+
+/** WIP: the ticket is in progress, or an agent run for it is queued, claimed or running. */
+export function isWip(task: Pick<Task, 'status' | 'pipelineState'>): boolean {
+  return (
+    task.status === 'in_progress' ||
+    task.pipelineState === 'queued' ||
+    task.pipelineState === 'claimed' ||
+    task.pipelineState === 'running'
+  );
+}
+
+/** True when the sprint has tickets and every one is ready_to_release or done. */
+export function isSprintReadyToClose(sprintTasks: Pick<Task, 'status'>[]): boolean {
+  return sprintTasks.length > 0 && sprintTasks.every((t) => isDelivered(t.status));
+}
+
+// ---- Labels ----
+
+export type LabelGroupId = 'lane' | 'origin' | 'gate';
+
+export interface LabelDef {
+  id: string;
+  group: LabelGroupId;
+  description: string;
+}
+
+export interface LabelGroupDef {
+  id: LabelGroupId;
+  title: string;
+  rule: string;
+}
+
+export const LABEL_GROUPS: readonly LabelGroupDef[] = [
+  { id: 'lane', title: 'Execution lane', rule: 'Exactly one. SM filters auto-dispatch on it.' },
+  { id: 'origin', title: 'Origin & type', rule: 'One or two.' },
+  { id: 'gate', title: 'Gate / blocker / SLA', rule: 'Added and removed as the ticket moves.' },
+];
+
+export const LABELS: readonly LabelDef[] = [
+  { id: 'code-only', group: 'lane', description: 'Auto-dispatch (codex/agy + Docker CI)' },
+  { id: 'data-only', group: 'lane', description: 'Human / data lane (SQLite copy, gold set, rag-eval)' },
+  { id: 'gpu-required', group: 'lane', description: 'Human / GPU lane (llama-server, gold compare, TTS/Whisper)' },
+  { id: 'n8n-live', group: 'lane', description: 'Human / live n8n workflow' },
+  { id: 'ops', group: 'lane', description: 'Human / Docker host ops (rebuild image, restart container)' },
+
+  { id: 'feature', group: 'origin', description: 'New feature' },
+  { id: 'quality', group: 'origin', description: 'Refine / TTS / RAG quality and benchmarks' },
+  { id: 'tech-debt', group: 'origin', description: 'Refactor, test coverage, CI/CD' },
+  { id: 'bug-police', group: 'origin', description: 'Bug found by Bug Police (17:00)' },
+  { id: 'qc-defect', group: 'origin', description: 'Defect found by QC EOD (18:00)' },
+  { id: 'docker-sec', group: 'origin', description: 'Finding from Docker Security Monitor (08:30)' },
+  { id: 'security', group: 'origin', description: 'CVE, secrets, path traversal, container hardening' },
+
+  { id: 'epic', group: 'gate', description: '≥ 5 AU; SM blocks dispatch until split' },
+  { id: 'needs-split', group: 'gate', description: 'BA wrote an Epic Split Proposal; awaiting split into 1–3 AU stories' },
+  { id: 'audit-passed', group: 'gate', description: 'Bug Police audited repoBranch: 0 urgent/high' },
+  { id: 'audit-blocked', group: 'gate', description: 'Bug Police found a severe bug / CONSTITUTION.md violation; blocks merge' },
+  { id: 'merge-conflict', group: 'gate', description: 'Tech Lead hit a complex conflict (merge --abort); needs Dev/Human' },
+  { id: 'sla-breach', group: 'gate', description: 'Docker Security finding past its 14-day SLA' },
+];
+
+export const MAX_LABELS = 6;
+export const MAX_LABEL_LENGTH = 24;
+
+const LABEL_MAP = new Map(LABELS.map((l) => [l.id, l]));
+
+export const labelDef = (id: string) => LABEL_MAP.get(id);
+
+/**
+ * Advisory checks against the label rules. Labels outside the catalogue are allowed;
+ * these only flag a missing or doubled lane, too many origin tags, and conflicting gates.
+ */
+export function labelWarnings(labels: string[]): string[] {
+  const inGroup = (g: LabelGroupId) => labels.filter((l) => LABEL_MAP.get(l)?.group === g);
+  const warnings: string[] = [];
+  const lanes = inGroup('lane');
+  if (lanes.length === 0) warnings.push('No execution lane label (code-only, data-only, gpu-required, n8n-live, ops).');
+  if (lanes.length > 1) warnings.push(`More than one execution lane: ${lanes.join(', ')}.`);
+  const origins = inGroup('origin');
+  if (origins.length === 0) warnings.push('No origin label (feature, quality, tech-debt, …).');
+  if (origins.length > 2) warnings.push(`More than two origin labels: ${origins.join(', ')}.`);
+  if (labels.includes('audit-passed') && labels.includes('audit-blocked')) {
+    warnings.push('Both audit-passed and audit-blocked are set.');
+  }
+  return warnings;
+}
+
+/** Why an agent run should not be auto-dispatched for these labels, or null if it may be. */
+export function dispatchBlocker(labels: string[]): string | null {
+  const lane = labels.find((l) => LABEL_MAP.get(l)?.group === 'lane');
+  if (lane && lane !== 'code-only') return `lane "${lane}" is a human lane`;
+  if (labels.includes('epic')) return 'labelled epic (split it first)';
+  if (labels.includes('needs-split')) return 'labelled needs-split';
+  return null;
+}

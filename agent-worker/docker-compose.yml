@@ -9,6 +9,8 @@ services:
       args:
         CODEX_VERSION: ${CODEX_VERSION:-latest}
         CLAUDE_CODE_VERSION: ${CLAUDE_CODE_VERSION:-latest}
+        # stable, a version such as 1.85.0, or none to leave Rust out.
+        RUST_TOOLCHAIN: ${RUST_TOOLCHAIN:-stable}
     container_name: cadence-agent-worker
     hostname: cadence-agent-worker
     init: true
@@ -26,6 +28,10 @@ services:
       CADENCE_ISOLATION: ${CADENCE_ISOLATION:-clone}
       CADENCE_RUNS_DIR: /runs
       CADENCE_KEEP_RUNS: ${CADENCE_KEEP_RUNS:-false}
+      # A project's repo folder (Cadence -> project -> Agent Repo Folder) is looked up under here.
+      CADENCE_REPOS_DIR: /repos
+      # Cargo build output per repo, on a volume, so a new clone does not rebuild from scratch.
+      CADENCE_CARGO_TARGET_ROOT: /cache/cargo-target
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
@@ -34,6 +40,10 @@ services:
     volumes:
       # The repo the agents work on. Defaults to this Cadence repo.
       - ${AGENT_WORKSPACE:-..}:/workspace
+      # Repos that projects can point at, by folder name. Defaults to the folder holding this repo.
+      # In clone mode (the default) agents clone it and push only their agent/<KEY> branch back.
+      - ${AGENT_REPOS:-../..}:/repos
+      - agent_cache:/cache
       - ./config:/config:ro
       # CLI logins (~/.claude, ~/.codex, ~/.gemini) survive restarts and rebuilds.
       - agent_home:/home/agent
@@ -52,6 +62,7 @@ volumes:
   agent_home:
   agent_hostkeys:
   agent_runs:
+  agent_cache:
 
 networks:
   n8n:

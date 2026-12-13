@@ -83,7 +83,7 @@ export function AgentPipelineHub({
   );
   const [testAgent, setTestAgent] = useState<AgentCliKind>('agy');
   const [testTaskKey, setTestTaskKey] = useState<string>(openTasks[0]?.key ?? tasks[0]?.key ?? '');
-  const [testStatus, setTestStatus] = useState<TaskStatus>('done');
+  const [testStatus, setTestStatus] = useState<TaskStatus>('in_review');
   const [testTitle, setTestTitle] = useState('Auto-triaged API regression test from local n8n');
   const [testSummary, setTestSummary] = useState(
     'Executed agent CLI via local n8n pipeline; unit tests green.'
@@ -174,8 +174,8 @@ curl -sS -X PATCH "${origin}/api/v1/tasks/$TASK_KEY/status" \\
       return `# 1. Export your scoped Cadence API token
 export CADENCE_TOKEN="${tokenHint}"
 
-# 2. Read open tasks assigned to Claude Code
-curl -sS "${origin}/api/v1/tasks?project=${projectKey}&agentCli=claude-code&status=todo" \\
+# 2. Read Ready, code-only tasks assigned to Claude Code
+curl -sS "${origin}/api/v1/tasks?project=${projectKey}&agentCli=claude-code&status=ready&label=code-only" \\
   -H "Authorization: Bearer $CADENCE_TOKEN" | jq '.tasks[] | {key, title, storyPoints}'
 
 # 3. Claim a queued task, run Claude Code headlessly, and report completion
@@ -210,7 +210,7 @@ agy -p "$PROMPT" --dangerously-skip-permissions && \\
 curl -sS -X PATCH "${origin}/api/v1/tasks/$TASK_KEY/status" \\
   -H "Authorization: Bearer $CADENCE_TOKEN" \\
   -H "Content-Type: application/json" \\
-  -d '{"status":"done","agentCli":"agy","summary":"Agy verified workflow and closed issue"}'`;
+  -d '{"status":"in_review","agentCli":"agy","summary":"Agy finished TDD and ci.ps1; ready for audit and QC"}'`;
   }, [activeCliTab, origin, newlyMintedToken, projectKey]);
 
   return (
@@ -739,7 +739,8 @@ curl -sS -X PATCH "${origin}/api/v1/tasks/$TASK_KEY/status" \\
                       className="mt-1 w-full rounded-md border border-slate-200 bg-white px-2.5 py-2 text-xs text-slate-900 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                     >
                       <option value="in_review">In Review</option>
-                      <option value="done">Done (+velocity)</option>
+                      <option value="ready_to_merge">Ready to Merge</option>
+                      <option value="ready_to_release">Ready to Release (+velocity)</option>
                     </select>
                   </div>
                 )}

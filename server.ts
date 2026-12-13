@@ -28,12 +28,21 @@ import {
   type TaskPatch,
   type TokenScope,
 } from './server/store.ts';
+import {
+  DEFAULT_TASK_STATUS,
+  MAX_LABEL_LENGTH,
+  MAX_LABELS,
+  STATUS_LABELS,
+  TASK_STATUS_IDS,
+  dispatchBlocker,
+  isDelivered,
+} from './src/shared/workflow.ts';
 
 dotenv.config();
 
 const PORT = 3000;
 const REALTIME_SESSION_COOKIE = 'cadence_realtime_session';
-const VALID_STATUSES = new Set<TaskStatus>(['todo', 'in_progress', 'in_review', 'done']);
+const VALID_STATUSES = new Set<TaskStatus>(TASK_STATUS_IDS);
 const VALID_PRIORITIES = new Set<TaskPriority>(['low', 'medium', 'high', 'urgent']);
 const VALID_TYPES = new Set<TaskType>(['story', 'bug', 'task', 'chore']);
 const VALID_AGENTS = new Set<AgentCliKind>(['codex', 'claude-code', 'agy']);
@@ -47,6 +56,9 @@ const VALID_PIPELINE_STATES = new Set<PipelineState>([
 ]);
 const VALID_SPRINT_STATUSES = new Set<SprintStatus>(['planned', 'active', 'completed']);
 const PROJECT_KEY_PATTERN = /^[A-Z][A-Z0-9]{1,9}$/;
+// A folder under the agent worker's repos root. Every segment starts with a letter or digit,
+// so neither `..` nor an absolute path gets through.
+const REPO_PATH_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*(\/[A-Za-z0-9][A-Za-z0-9._-]*)*$/;
 const DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 
 type Actor = { name: string; kind: 'human' | 'agent' | 'n8n'; agentCli?: AgentCliKind };
@@ -60,6 +72,17 @@ class HttpError extends Error {
   ) {
     super(message);
   }
+}
+
+function parseRepoPath(value: unknown): string {
+  const path = sanitizeString(value, 200).replace(/\\/g, '/').replace(/\/+$/, '');
+  if (path && !REPO_PATH_PATTERN.test(path)) {
+    throw new HttpError(
+      400,
+      'Repo folder must be a path under the agent worker repos root, e.g. audiobook-pipeline (letters, digits, . _ - and /).'
+    );
+  }
+  return path;
 }
 
 function sanitizeString(value: unknown, maxLen: number): string {
@@ -82,13 +105,19 @@ function sanitizeSafeUrl(value: unknown): string {
   }
 }
 
+/** A task status from a request; the retired `todo` still reads as `backlog`. */
+function parseStatus(value: unknown): TaskStatus | undefined {
+  if (value === 'todo') return 'backlog';
+  return VALID_STATUSES.has(value as TaskStatus) ? (value as TaskStatus) : undefined;
+}
+
 function sanitizeLabels(value: unknown): string[] {
   if (!Array.isArray(value)) return [];
   return value
     .filter((item): item is string => typeof item === 'string')
-    .map((s) => s.trim().toLowerCase().slice(0, 24))
-    .filter(Boolean)
-    .slice(0, 6);
+    .map((s) => s.trim().toLowerCase().slice(0, MAX_LABEL_LENGTH))
+    .filter((s, i, all) => s && all.indexOf(s) === i)
+    .slice(0, MAX_LABELS);
 }
 
 function sanitizeDate(value: unknown): string {
@@ -365,8 +394,8 @@ async function startServer() {
       endpoints: [
         { method: 'GET', path: '/api/v1/projects', description: 'List projects' },
         { method: 'POST', path: '/api/v1/projects', description: 'Create a project (key, name, description)' },
-        { method: 'GET', path: '/api/v1/tasks', description: 'List tasks (query: project, sprintId, status, agentCli, pipelineState, backlog=true)' },
-        { method: 'GET', path: '/api/v1/tasks/:idOrKey', description: 'Read a task by ID or issue key (e.g. CAD-106)' },
+        { method: 'GET', path: '/api/v1/tasks', description: 'List tasks (query: project, sprintId, status, agentCli, pipelineState, label (prefix - to exclude), backlog=true)' },
+        { method: 'GET', path: '/api/v1/tasks/:idOrKey', description: 'Read a task by ID or issue key (e.g. CAD-106), with its project (repoPath included)' },
         { method: 'POST', path: '/api/v1/tasks', description: 'Create a backlog or sprint task in a project' },
         { method: 'PATCH', path: '/api/v1/tasks/:idOrKey', description: 'Update any task fields' },
         { method: 'PATCH', path: '/api/v1/tasks/:idOrKey/status', description: 'Fast status update for CLI agents' },
@@ -398,7 +427,7 @@ async function startServer() {
     (process.env.N8N_DISPATCH_STATUSES ?? 'in_progress')
       .split(',')
       .map((s) => s.trim())
-      .filter((s): s is TaskStatus => VALID_STATUSES.has(s as TaskStatus) && s !== 'done')
+      .filter((s): s is TaskStatus => VALID_STATUSES.has(s as TaskStatus) && !isDelivered(s as TaskStatus))
   );
 
   function agentCliOf(task: Task): AgentCliKind | undefined {
@@ -410,10 +439,12 @@ async function startServer() {
     if (!process.env.N8N_DISPATCH_WEBHOOK_URL?.trim()) return false;
     // The runner's own callbacks must never re-dispatch the task they report on.
     if (actor.kind === 'n8n') return false;
-    if (!agentCliOf(after) || after.status === 'done') return false;
+    if (!agentCliOf(after) || isDelivered(after.status)) return false;
     if (after.pipelineState === 'claimed' || after.pipelineState === 'running') return false;
 
-    const inDispatchStatus = dispatchStatuses.has(after.status);
+    // A status move only auto-dispatches code-only work that is not an unsplit epic;
+    // queueing a task explicitly still dispatches it.
+    const inDispatchStatus = dispatchStatuses.has(after.status) && dispatchBlocker(after.labels) === null;
     if (!before) return inDispatchStatus || after.pipelineState === 'queued';
     const statusChanged = before.status !== after.status;
     const assigneeChanged = before.assigneeId !== after.assigneeId;
@@ -529,7 +560,7 @@ async function startServer() {
     const task = await store.createTask(projectId, {
       title,
       description: sanitizeString(req.body?.description, 2000),
-      status: VALID_STATUSES.has(req.body?.status) ? req.body.status : 'todo',
+      status: parseStatus(req.body?.status) ?? DEFAULT_TASK_STATUS,
       priority: VALID_PRIORITIES.has(req.body?.priority) ? req.body.priority : 'medium',
       type: VALID_TYPES.has(req.body?.type) ? req.body.type : 'task',
       storyPoints: parseStoryPoints(req.body?.storyPoints) ?? 3,
@@ -571,8 +602,9 @@ async function startServer() {
       patch.description = sanitizeString(req.body.description, 2000);
     }
     if (req.body?.status !== undefined) {
-      if (!VALID_STATUSES.has(req.body.status)) throw new HttpError(400, 'Invalid status value.');
-      patch.status = req.body.status;
+      const status = parseStatus(req.body.status);
+      if (!status) throw new HttpError(400, `Invalid status value. Use one of: ${TASK_STATUS_IDS.join(', ')}.`);
+      patch.status = status;
     }
     if (req.body?.priority !== undefined) {
       if (!VALID_PRIORITIES.has(req.body.priority)) throw new HttpError(400, 'Invalid priority value.');
@@ -619,7 +651,11 @@ async function startServer() {
       patch.lastAgentRun = {
         agentCli: actor.agentCli,
         startedAt: existing.lastAgentRun?.startedAt ?? new Date().toISOString(),
-        finishedAt: patch.status === 'done' || patch.status === 'in_review' ? new Date().toISOString() : undefined,
+        // The agent's part ends once the task leaves In Progress for review or later.
+        finishedAt:
+          patch.status && TASK_STATUS_IDS.indexOf(patch.status) >= TASK_STATUS_IDS.indexOf('in_review')
+            ? new Date().toISOString()
+            : undefined,
         summary: summary || existing.lastAgentRun?.summary,
         exitCode: typeof req.body?.exitCode === 'number' ? req.body.exitCode : existing.lastAgentRun?.exitCode,
         workflowRunId: sanitizeString(req.body?.workflowRunId, 60) || existing.lastAgentRun?.workflowRunId,
@@ -632,18 +668,12 @@ async function startServer() {
     const velocity = await broadcastTask('task:updated', updated);
 
     if (existing.status !== updated.status || existing.pipelineState !== updated.pipelineState || summary) {
-      const statusLabels: Record<TaskStatus, string> = {
-        todo: 'To Do',
-        in_progress: 'In Progress',
-        in_review: 'In Review',
-        done: 'Done',
-      };
       let action = `Updated ${updated.key}`;
       if (existing.status !== updated.status) {
         action =
           updated.status === 'done'
             ? `Completed ${updated.key} (+${updated.storyPoints} pts)`
-            : `Moved ${updated.key} to ${statusLabels[updated.status]}`;
+            : `Moved ${updated.key} to ${STATUS_LABELS[updated.status]}`;
       } else if (existing.pipelineState !== updated.pipelineState && updated.pipelineState === 'queued') {
         action = `Queued ${updated.key} for n8n pipeline`;
       }
@@ -751,7 +781,7 @@ async function startServer() {
         action: `${verb} ${result.sprint.name}`,
         details:
           patch.status === 'completed'
-            ? `Delivered ${result.sprint.completedPoints}/${result.sprint.committedPoints} pts (${result.rolledTasks.length} incomplete moved to Backlog).`
+            ? `Delivered ${result.sprint.completedPoints}/${result.sprint.committedPoints} pts (${result.releasedTasks.length} released to Done, ${result.rolledTasks.length} incomplete moved to Backlog).`
             : result.sprint.goal,
       });
     }
@@ -767,7 +797,12 @@ async function startServer() {
     const name = sanitizeString(req.body?.name, 80);
     if (!name) throw new HttpError(400, 'Project name is required.');
 
-    const project = await store.createProject({ key, name, description: sanitizeString(req.body?.description, 500) });
+    const project = await store.createProject({
+      key,
+      name,
+      description: sanitizeString(req.body?.description, 500),
+      repoPath: parseRepoPath(req.body?.repoPath),
+    });
     const velocity = await store.getVelocity(project.id);
     broadcast({ type: 'project:created', payload: { projectId: project.id, project, velocity } });
     await recordActivity({
@@ -820,12 +855,12 @@ async function startServer() {
       pipelineState = 'running';
       action = `${agentDisplay} updated progress on ${existing.key}`;
     } else if (event === 'complete') {
-      status = VALID_STATUSES.has(req.body?.status) ? req.body.status : 'in_review';
+      status = parseStatus(req.body?.status) ?? 'in_review';
       pipelineState = 'completed';
       action =
         status === 'done'
           ? `${agentDisplay} completed ${existing.key} (+${existing.storyPoints} pts)`
-          : `${agentDisplay} finished ${existing.key} -> In Review`;
+          : `${agentDisplay} finished ${existing.key} -> ${STATUS_LABELS[status]}`;
     } else if (event === 'failed') {
       pipelineState = 'failed';
       action = `${agentDisplay} run failed on ${existing.key}`;
@@ -912,13 +947,14 @@ async function startServer() {
   app.post('/api/workspace/projects', requireWorkspaceAccess, route((req, res) => handleCreateProject(req, res, WORKSPACE_USER)));
 
   app.patch('/api/workspace/projects/:id', requireWorkspaceAccess, route(async (req, res) => {
-    const patch: { name?: string; description?: string } = {};
+    const patch: { name?: string; description?: string; repoPath?: string } = {};
     if (req.body?.name !== undefined) {
       const name = sanitizeString(req.body.name, 80);
       if (!name) throw new HttpError(400, 'Project name cannot be empty.');
       patch.name = name;
     }
     if (req.body?.description !== undefined) patch.description = sanitizeString(req.body.description, 500);
+    if (req.body?.repoPath !== undefined) patch.repoPath = parseRepoPath(req.body.repoPath);
 
     const project = await store.updateProject(req.params.id, patch);
     if (!project) throw new HttpError(404, 'Project not found.');
@@ -1008,18 +1044,31 @@ async function startServer() {
   app.get('/api/v1/tasks', requireExternalAgentAuth, route(async (req, res) => {
     const project = await resolveProject(req, { required: false, fallbackToOnly: false });
     let tasks = await store.listTasks(project?.id);
-    const { sprintId, status, agentCli, pipelineState, backlog } = req.query;
+    const { sprintId, status, agentCli, pipelineState, backlog, label } = req.query;
 
     if (backlog === 'true') {
       tasks = tasks.filter((t) => t.sprintId === null);
     } else if (typeof sprintId === 'string' && sprintId.trim()) {
       tasks = tasks.filter((t) => t.sprintId === sprintId.trim());
     }
-    if (typeof status === 'string' && VALID_STATUSES.has(status as TaskStatus)) {
-      tasks = tasks.filter((t) => t.status === status);
+    const statusFilter = parseStatus(status);
+    if (statusFilter) {
+      tasks = tasks.filter((t) => t.status === statusFilter);
     }
     if (typeof pipelineState === 'string' && VALID_PIPELINE_STATES.has(pipelineState as PipelineState)) {
       tasks = tasks.filter((t) => t.pipelineState === pipelineState);
+    }
+    // label=code-only keeps tasks carrying that label; label=-epic drops tasks carrying it.
+    // Repeat the parameter or comma-separate values to combine filters.
+    const labelFilters = (Array.isArray(label) ? label : [label])
+      .filter((v): v is string => typeof v === 'string')
+      .flatMap((v) => v.split(','))
+      .map((v) => v.trim().toLowerCase())
+      .filter(Boolean);
+    for (const filter of labelFilters) {
+      const exclude = filter.startsWith('-');
+      const name = exclude ? filter.slice(1) : filter;
+      if (name) tasks = tasks.filter((t) => t.labels.includes(name) !== exclude);
     }
     if (typeof agentCli === 'string' && VALID_AGENTS.has(agentCli as AgentCliKind)) {
       const agent = store.getMemberByAgentCli(agentCli as AgentCliKind);
@@ -1032,7 +1081,9 @@ async function startServer() {
   app.get('/api/v1/tasks/:idOrKey', requireExternalAgentAuth, route(async (req, res) => {
     const task = await store.findTask(req.params.idOrKey);
     if (!task) throw new HttpError(404, `Task '${req.params.idOrKey}' not found.`);
-    res.json({ task });
+    // The project rides along so the agent worker can pick the repo to clone (cadence-run).
+    const project = await store.findProject(task.projectId);
+    res.json({ task, project });
   }));
 
   app.post('/api/v1/tasks', requireExternalAgentAuth, route((req, res) =>
@@ -1078,7 +1129,7 @@ async function startServer() {
 
     const tasks = (await store.listTasks(project?.id))
       .filter((task) => {
-        if (task.pipelineState !== 'queued' || task.status === 'done') return false;
+        if (task.pipelineState !== 'queued' || isDelivered(task.status)) return false;
         if (!agentFilter) return true;
         return store.getMemberById(task.assigneeId)?.cliKind === agentFilter;
       })

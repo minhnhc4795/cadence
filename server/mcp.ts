@@ -1,6 +1,7 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import type { TeamMember } from '../src/shared/types.ts';
+import { LABEL_GROUPS, LABELS, MAX_LABEL_LENGTH, MAX_LABELS, TASK_STATUSES, TASK_STATUS_IDS } from '../src/shared/workflow.ts';
 
 /**
  * Cadence MCP server. Every tool calls the dashboard's own /api/v1 REST API with the caller's
@@ -15,7 +16,16 @@ export interface CadenceMcpContext {
   getMembers: () => TeamMember[];
 }
 
-const status = z.enum(['todo', 'in_progress', 'in_review', 'done']);
+const status = z
+  .enum(TASK_STATUS_IDS)
+  .describe(
+    'Workflow status: ' +
+      TASK_STATUSES.map((s) => `${s.id} (${s.description} Next: ${s.handledBy})`).join('; ')
+  );
+
+const labelGuide = LABEL_GROUPS.map(
+  (g) => `${g.title} (${g.rule}): ${LABELS.filter((l) => l.group === g.id).map((l) => l.id).join(', ')}`
+).join('. ');
 const priority = z.enum(['low', 'medium', 'high', 'urgent']);
 const taskType = z.enum(['story', 'bug', 'task', 'chore']);
 const agentCli = z.enum(['codex', 'claude-code', 'agy']);
@@ -37,13 +47,17 @@ const taskFields = {
   agentCli: agentCli
     .optional()
     .describe('Agent CLI doing the work: assigns the task to that agent (unless assigneeId is given) and is credited in the activity feed.'),
-  labels: z.array(z.string()).max(6).optional().describe("Up to 6 labels, lowercased, max 24 chars each. Replaces the existing labels."),
+  labels: z
+    .array(z.string().max(MAX_LABEL_LENGTH))
+    .max(MAX_LABELS)
+    .optional()
+    .describe(`Up to ${MAX_LABELS} labels, lowercased, max ${MAX_LABEL_LENGTH} chars each. Replaces the existing labels. ${labelGuide}.`),
   repoBranch: z.string().max(100).optional(),
   prUrl: z.union([z.string().url(), z.literal("")]).optional().describe("http(s) pull request URL; empty string clears it."),
   pipelineState: pipelineState.optional().describe('Set "queued" to hand the task to the local n8n runner.'),
 };
 
-type Query = Record<string, string | number | boolean | undefined>;
+type Query = Record<string, string | number | boolean | string[] | undefined>;
 
 export function createCadenceMcpServer(ctx: CadenceMcpContext): McpServer {
   const server = new McpServer(
@@ -52,6 +66,7 @@ export function createCadenceMcpServer(ctx: CadenceMcpContext): McpServer {
       instructions:
         'Cadence is a sprint board. Work is grouped in projects (key such as CAD); tasks have issue keys like CAD-12. ' +
         'Start with cadence_list_projects. Tasks without sprintId go to the backlog. ' +
+        `Tasks move through ${TASK_STATUS_IDS.join(' -> ')}. ` +
         'Use cadence_list_members for assignee ids, or pass agentCli to assign an agent CLI.',
     }
   );
@@ -59,7 +74,8 @@ export function createCadenceMcpServer(ctx: CadenceMcpContext): McpServer {
   async function api(method: string, path: string, { query, body }: { query?: Query; body?: unknown } = {}) {
     const url = new URL(`/api/v1${path}`, ctx.apiOrigin);
     for (const [k, v] of Object.entries(query ?? {})) {
-      if (v !== undefined && v !== '') url.searchParams.set(k, String(v));
+      if (Array.isArray(v)) v.forEach((item) => url.searchParams.append(k, item));
+      else if (v !== undefined && v !== '') url.searchParams.set(k, String(v));
     }
     const response = await fetch(url, {
       method,
@@ -117,6 +133,11 @@ export function createCadenceMcpServer(ctx: CadenceMcpContext): McpServer {
         key: z.string().regex(/^[A-Z][A-Z0-9]{1,9}$/, '2-10 chars, uppercase letters/digits, starts with a letter'),
         name: z.string().min(1).max(80),
         description: z.string().max(500).optional(),
+        repoPath: z
+          .string()
+          .max(200)
+          .optional()
+          .describe("Repo folder under the agent worker's repos root (e.g. audiobook-pipeline); empty = default workspace"),
       },
       annotations: write,
     },
@@ -147,6 +168,10 @@ export function createCadenceMcpServer(ctx: CadenceMcpContext): McpServer {
         status: status.optional(),
         pipelineState: pipelineState.optional(),
         agentCli: agentCli.optional().describe('Only tasks assigned to this agent CLI.'),
+        label: z
+          .array(z.string().min(1))
+          .optional()
+          .describe('Label filters, all must hold: "code-only" keeps tasks with that label, "-epic" drops tasks with it.'),
       },
       annotations: readOnly,
     },
@@ -169,7 +194,7 @@ export function createCadenceMcpServer(ctx: CadenceMcpContext): McpServer {
     {
       title: 'Create task',
       description:
-        'Create a task in a project. Without sprintId it goes to the backlog. Defaults: status todo, priority medium, type task, 3 points.',
+        'Create a task in a project. Without sprintId it goes to the backlog. Defaults: status backlog, priority medium, type task, 3 points.',
       inputSchema: {
         project: projectRef.optional().describe('Project key or id. Not needed when sprintId is given.'),
         title: z.string().min(1).max(180),
