@@ -9,6 +9,7 @@ import { createCadenceMcpServer } from './server/mcp.ts';
 import { buildAgentPrompt, buildCliCommand, buildN8nWorkflowJson } from './src/shared/agentCommands.ts';
 import type {
   AgentCliKind,
+  AgentRunUsage,
   PipelineState,
   Project,
   RealtimeMessage,
@@ -93,6 +94,49 @@ function sanitizeLabels(value: unknown): string[] {
 function sanitizeDate(value: unknown): string {
   const raw = sanitizeString(value, 20);
   return DATE_PATTERN.test(raw) && !Number.isNaN(Date.parse(raw)) ? raw : '';
+}
+
+/**
+ * The `usage` of an n8n report: the CADENCE_USAGE JSON that cadence-run prints, as an object or
+ * still as its JSON string. Anything that is not a sane non-negative number is dropped.
+ */
+function parseRunUsage(value: unknown): AgentRunUsage | undefined {
+  let raw = value;
+  if (typeof raw === 'string') {
+    if (raw.length > 4000) return undefined;
+    try {
+      raw = JSON.parse(raw);
+    } catch {
+      return undefined;
+    }
+  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const src = raw as Record<string, unknown>;
+  const usage: AgentRunUsage = {};
+  const count = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 && v < 1e13 ? Math.round(v) : undefined);
+  const intFields = [
+    'durationMs',
+    'inputTokens',
+    'cachedInputTokens',
+    'outputTokens',
+    'reasoningTokens',
+    'totalTokens',
+    'numTurns',
+  ] as const;
+  for (const field of intFields) {
+    const num = count(src[field]);
+    if (num !== undefined) usage[field] = num;
+  }
+  if (typeof src.costUsd === 'number' && Number.isFinite(src.costUsd) && src.costUsd >= 0 && src.costUsd < 1e6) {
+    usage.costUsd = Math.round(src.costUsd * 1e6) / 1e6;
+  }
+  const model = sanitizeString(src.model, 80);
+  if (model) usage.model = model;
+  if (usage.totalTokens === undefined && (usage.inputTokens !== undefined || usage.outputTokens !== undefined)) {
+    // Reasoning tokens are already inside outputTokens for the CLIs that report them.
+    usage.totalTokens = (usage.inputTokens ?? 0) + (usage.outputTokens ?? 0);
+  }
+  return Object.keys(usage).length > 0 ? usage : undefined;
 }
 
 function parseStoryPoints(value: unknown): number | undefined {
@@ -333,6 +377,7 @@ async function startServer() {
         { method: 'GET', path: '/api/v1/pipeline/queue', description: 'List tasks queued for local n8n execution (query: project, agentCli)' },
         { method: 'POST', path: '/api/v1/pipeline/claim', description: 'Atomically claim next queued task & get CLI command (body: project, agentCli)' },
         { method: 'POST', path: '/api/v1/webhooks/n8n', description: 'Push n8n/agent execution events (assign, progress, complete, failed, create_backlog)' },
+      { method: 'GET', path: '/api/v1/runs', description: 'Agent run usage telemetry with totals (query: project, task, agentCli, limit)' },
         { method: 'POST', path: '/mcp', description: 'MCP server (Streamable HTTP) exposing the same project, task, sprint and velocity operations as tools' },
       ],
     });
@@ -737,7 +782,7 @@ async function startServer() {
 
   async function handleN8nWebhookEvent(req: Request, res: Response) {
     const event = sanitizeString(req.body?.event, 40);
-    const agentCli: AgentCliKind = VALID_AGENTS.has(req.body?.agentCli) ? req.body.agentCli : 'claude-code';
+    const agentCli: AgentCliKind = VALID_AGENTS.has(req.body?.agentCli) ? req.body.agentCli : 'agy';
     const agentMember = store.getMemberByAgentCli(agentCli);
     const agentDisplay = agentMember?.name ?? agentCli;
 
@@ -755,7 +800,12 @@ async function startServer() {
     const summary = sanitizeString(req.body?.summary, 600);
     const prUrl = sanitizeSafeUrl(req.body?.prUrl);
     const repoBranch = sanitizeString(req.body?.repoBranch, 100);
-    const workflowRunId = sanitizeString(req.body?.workflowRunId, 60) || `n8n-${crypto.randomUUID().slice(0, 6)}`;
+    const workflowRunId =
+      sanitizeString(req.body?.workflowRunId, 60) ||
+      existing.lastAgentRun?.workflowRunId ||
+      `n8n-${crypto.randomUUID().slice(0, 6)}`;
+    const finished = event === 'complete' || event === 'failed';
+    const usage = finished ? parseRunUsage(req.body?.usage) : undefined;
 
     let status: TaskStatus = existing.status;
     let pipelineState: PipelineState = existing.pipelineState;
@@ -798,12 +848,40 @@ async function startServer() {
           summary: summary || `${event} reported by local n8n pipeline`,
           exitCode: typeof req.body?.exitCode === 'number' ? req.body.exitCode : event === 'failed' ? 1 : 0,
           workflowRunId,
+          ...(usage ? { usage } : {}),
         },
       },
       existing
     );
 
     const velocity = updated ? await broadcastTask('task:updated', updated) : await store.getVelocity(existing.projectId);
+
+    // Telemetry: every finished run becomes one agent_runs row, with or without reported usage.
+    if (finished) {
+      const finishedAt = new Date().toISOString();
+      // The claim stamped startedAt; a run reported without a claim has no start.
+      const startedAt = existing.pipelineState === 'running' ? existing.lastAgentRun?.startedAt : undefined;
+      const wallClockMs = startedAt ? Date.parse(finishedAt) - Date.parse(startedAt) : NaN;
+      const exitCode = typeof req.body?.exitCode === 'number' ? req.body.exitCode : event === 'failed' ? 1 : 0;
+      const run = await store.recordAgentRun({
+        projectId: existing.projectId,
+        taskId: existing.id,
+        taskKey: existing.key,
+        agentCli,
+        outcome: event === 'complete' ? 'succeeded' : 'failed',
+        exitCode,
+        workflowRunId,
+        ...(repoBranch ? { branch: repoBranch } : {}),
+        ...(startedAt ? { startedAt } : {}),
+        finishedAt,
+        ...usage,
+        // cadence-run's own timing wins; otherwise claim-to-report wall clock.
+        ...(usage?.durationMs === undefined && Number.isFinite(wallClockMs) && wallClockMs >= 0
+          ? { durationMs: wallClockMs }
+          : {}),
+      });
+      broadcast({ type: 'run:recorded', payload: run });
+    }
     const activity = await recordActivity({
       projectId: existing.projectId,
       actorName: 'n8n Local Runner',
@@ -1044,6 +1122,37 @@ async function startServer() {
   }));
 
   app.post('/api/v1/webhooks/n8n', requireExternalAgentAuth, route(handleN8nWebhookEvent));
+
+  app.get('/api/v1/runs', requireExternalAgentAuth, route(async (req, res) => {
+    const project = await resolveProject(req, { required: false, fallbackToOnly: false });
+    const taskRef = typeof req.query.task === 'string' ? req.query.task.trim() : undefined;
+    const limit = Number(req.query.limit);
+    let runs = await store.listAgentRuns({
+      projectId: project?.id,
+      taskRef,
+      limit: Number.isFinite(limit) && limit > 0 ? limit : 200,
+    });
+    if (typeof req.query.agentCli === 'string' && VALID_AGENTS.has(req.query.agentCli as AgentCliKind)) {
+      runs = runs.filter((r) => r.agentCli === req.query.agentCli);
+    }
+    const sum = (pick: (r: (typeof runs)[number]) => number | undefined) =>
+      runs.reduce((total, r) => total + (pick(r) ?? 0), 0);
+    res.json({
+      count: runs.length,
+      totals: {
+        runs: runs.length,
+        succeeded: runs.filter((r) => r.outcome === 'succeeded').length,
+        inputTokens: sum((r) => r.inputTokens),
+        outputTokens: sum((r) => r.outputTokens),
+        totalTokens: sum((r) => r.totalTokens),
+        // Only CLIs that report cost contribute; see costReportedRuns.
+        costUsd: Math.round(sum((r) => r.costUsd) * 1e6) / 1e6,
+        costReportedRuns: runs.filter((r) => r.costUsd !== undefined).length,
+        durationMs: sum((r) => r.durationMs),
+      },
+      runs,
+    });
+  }));
 
   // =========================================================================
   // 3. MCP SERVER (/mcp, stateless Streamable HTTP, same Agent API Token as /api/v1)

@@ -1,8 +1,16 @@
 import { useEffect, useState } from 'react';
 import { Check, Copy, ExternalLink, Play, Trash2, X } from 'lucide-react';
 import { buildCliCommand } from '../shared/agentCommands.ts';
+import {
+  AGENT_CLI_LABELS,
+  formatCost,
+  formatDuration,
+  formatTokens,
+  totalsOf,
+} from '../shared/usage.ts';
 import type {
   AgentCliKind,
+  AgentRun,
   PipelineState,
   Sprint,
   Task,
@@ -16,6 +24,8 @@ interface TaskDrawerProps {
   task: Task | null;
   sprints: Sprint[];
   members: TeamMember[];
+  /** Telemetry of this task's agent runs, newest first. */
+  runs?: AgentRun[];
   onClose: () => void;
   onSave: (
     taskId: string,
@@ -40,6 +50,7 @@ export function TaskDrawer({
   task,
   sprints,
   members,
+  runs = [],
   onClose,
   onSave,
   onDelete,
@@ -56,7 +67,7 @@ export function TaskDrawer({
   const [prUrl, setPrUrl] = useState('');
   const [pipelineState, setPipelineState] = useState<PipelineState>('idle');
 
-  const [selectedCli, setSelectedCli] = useState<AgentCliKind>('claude-code');
+  const [selectedCli, setSelectedCli] = useState<AgentCliKind>('agy');
   const [copiedCmd, setCopiedCmd] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -77,9 +88,7 @@ export function TaskDrawer({
     setConfirmDelete(false);
 
     const assigned = members.find((m) => m.id === task.assigneeId);
-    if (assigned?.cliKind) {
-      setSelectedCli(assigned.cliKind);
-    }
+    setSelectedCli(assigned?.cliKind ?? 'agy');
   }, [task, members]);
 
   if (!task) return null;
@@ -404,6 +413,8 @@ export function TaskDrawer({
                 )}
               </div>
             )}
+
+            {runs.length > 0 && <TaskUsage runs={runs} />}
           </div>
 
           {/* Drawer Footer */}
@@ -461,6 +472,45 @@ export function TaskDrawer({
           </div>
         </form>
       </div>
+    </div>
+  );
+}
+
+
+/** Usage telemetry of one task: totals across its runs, then the latest runs. */
+function TaskUsage({ runs }: { runs: AgentRun[] }) {
+  const totals = totalsOf(runs);
+  const stats: { label: string; value: string }[] = [
+    { label: 'Runs', value: totals.failed > 0 ? `${totals.runs} (${totals.failed} failed)` : String(totals.runs) },
+    { label: 'Tokens', value: totals.tokenReportedRuns > 0 ? formatTokens(totals.totalTokens) : '—' },
+    { label: 'Agent time', value: totals.timedRuns > 0 ? formatDuration(totals.durationMs) : '—' },
+    { label: 'Cost', value: totals.costReportedRuns > 0 ? formatCost(totals.costUsd) : '—' },
+  ];
+  return (
+    <div className="mt-4 border-t border-slate-200 pt-3 dark:border-slate-800">
+      <div className="mb-2 text-xs font-medium text-slate-900 dark:text-slate-200">Agent usage</div>
+      <dl className="grid grid-cols-4 gap-2">
+        {stats.map((s) => (
+          <div key={s.label}>
+            <dt className="text-[11px] text-slate-500 dark:text-slate-400">{s.label}</dt>
+            <dd className="font-mono text-sm font-semibold tabular-nums text-slate-900 dark:text-slate-100">{s.value}</dd>
+          </div>
+        ))}
+      </dl>
+      <ul className="mt-2 space-y-1 text-[11px] text-slate-600 dark:text-slate-400">
+        {runs.slice(0, 5).map((run) => (
+          <li key={run.id} className="flex justify-between gap-3 font-mono tabular-nums">
+            <span className="truncate">
+              {new Date(run.finishedAt).toLocaleString()} · {AGENT_CLI_LABELS[run.agentCli]} ·{' '}
+              {run.outcome === 'succeeded' ? 'succeeded' : `failed (exit ${run.exitCode ?? '?'})`}
+            </span>
+            <span className="shrink-0">
+              {run.totalTokens !== undefined ? `${formatTokens(run.totalTokens)} tokens` : '—'}
+              {run.durationMs !== undefined ? ` · ${formatDuration(run.durationMs)}` : ''}
+            </span>
+          </li>
+        ))}
+      </ul>
     </div>
   );
 }

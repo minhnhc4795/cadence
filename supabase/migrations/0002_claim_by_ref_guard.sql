@@ -46,7 +46,7 @@ begin
   v_cli := coalesce(
     p_agent_cli,
     case when v_assignee.kind = 'agent' then v_assignee.cli_kind end,
-    'claude-code'
+    'agy'
   );
 
   select m.id into v_agent_id

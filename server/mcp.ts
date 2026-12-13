@@ -266,5 +266,22 @@ export function createCadenceMcpServer(ctx: CadenceMcpContext): McpServer {
     (args) => run(() => api('GET', '/velocity', { query: args }))
   );
 
+  server.registerTool(
+    'cadence_list_agent_runs',
+    {
+      title: 'List agent runs',
+      description:
+        'Usage telemetry of agent CLI runs, newest first, with totals: tokens, duration, outcome, and cost where the CLI reports it (Claude Code only).',
+      inputSchema: {
+        project: projectRef.optional(),
+        task: z.string().max(64).optional().describe('Task key or id'),
+        agentCli: agentCli.optional(),
+        limit: z.number().int().min(1).max(2000).optional(),
+      },
+      annotations: readOnly,
+    },
+    (args) => run(() => api('GET', '/runs', { query: args }))
+  );
+
   return server;
 }

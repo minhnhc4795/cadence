@@ -35,14 +35,20 @@ if [ -z "${prompt//[[:space:]]/}" ]; then
   exit 64
 fi
 
-read -ra codex_args <<< "${CODEX_ARGS:---full-auto --skip-git-repo-check}"
+read -ra codex_args <<< "${CODEX_ARGS:---sandbox workspace-write --skip-git-repo-check}"
 read -ra claude_args <<< "${CLAUDE_ARGS:---allowedTools Bash,Edit,Read,Write,mcp__cadence}"
 read -ra agy_args <<< "${AGY_ARGS:---dangerously-skip-permissions}"
 
+# Telemetry: every CLI runs with JSON output, so its token usage can be read afterwards.
+# The agent's answer is printed as plain text, followed by one CADENCE_USAGE=<json> line.
+out_file="$(mktemp)"
+last_file="$(mktemp)"
+trap 'rm -f "$out_file" "$last_file"' EXIT
+
 case "$agent" in
-  codex)       cmd=(codex exec "${codex_args[@]}" "$prompt") ;;
-  claude-code) cmd=(claude -p "$prompt" "${claude_args[@]}") ;;
-  agy)         cmd=(agy -p "$prompt" "${agy_args[@]}") ;;
+  codex)       cmd=(codex exec --json -o "$last_file" "${codex_args[@]}" "$prompt") ;;
+  claude-code) cmd=(claude -p "$prompt" --output-format json "${claude_args[@]}") ;;
+  agy)         cmd=(agy -p "$prompt" --output-format json "${agy_args[@]}") ;;
   *)
     echo "cadence-run: unknown agent CLI '$agent' (use codex, claude-code or agy)" >&2
     exit 64
@@ -53,6 +59,88 @@ if ! command -v "${cmd[0]}" > /dev/null; then
   echo "cadence-run: '${cmd[0]}' is not installed in the agent worker" >&2
   exit 127
 fi
+
+# Prints the agent's answer, then CADENCE_USAGE=<json>. Fields a CLI does not report are left
+# out, never set to 0. Unparseable output (a CLI error in plain text) is passed through as is.
+report_run() {
+  local duration_ms="$1" text usage model=""
+  case "$agent" in
+    claude-code)
+      text="$(jq -r '.result // empty' "$out_file" 2> /dev/null)" || text=""
+      usage="$(jq -c '
+        (.usage // null) as $u
+        | {
+            inputTokens: (if $u then ($u.input_tokens // 0) + ($u.cache_creation_input_tokens // 0) + ($u.cache_read_input_tokens // 0) else null end),
+            cachedInputTokens: ($u.cache_read_input_tokens // null),
+            outputTokens: ($u.output_tokens // null),
+            costUsd: (.total_cost_usd // null),
+            numTurns: (.num_turns // null),
+            model: ((.modelUsage // {}) | keys | first // null)
+          }
+        | .totalTokens = (if .inputTokens != null and .outputTokens != null then .inputTokens + .outputTokens else null end)' \
+        "$out_file" 2> /dev/null)" || usage=""
+      ;;
+    codex)
+      text="$(cat "$last_file" 2> /dev/null)"
+      if [ -z "${text//[[:space:]]/}" ]; then
+        # An empty final answer: fall back to the last agent message with text, then to errors.
+        text="$(jq -Rrn '[inputs | fromjson? | select(.type == "item.completed" and .item.type == "agent_message") | .item.text | select(. != null and (gsub("\\s"; "") != ""))] | last // empty' "$out_file" 2> /dev/null)" || text=""
+      fi
+      if [ -z "${text//[[:space:]]/}" ]; then
+        text="$(jq -Rr 'fromjson? | select(.type == "error" or .type == "turn.failed") | (.message // .error.message // empty)' "$out_file" 2> /dev/null)" || text=""
+      fi
+      # Never pass the raw event stream on as the answer once it parsed as JSON.
+      if [ -z "${text//[[:space:]]/}" ] && jq -Rn -e '[inputs | fromjson?] | length > 0' "$out_file" > /dev/null 2>&1; then
+        text="(codex finished without a message)"
+      fi
+      usage="$(jq -Rn -c '
+        [inputs | fromjson? | select(.type == "turn.completed") | .usage] as $turns
+        | if ($turns | length) == 0 then {} else {
+            inputTokens: ($turns | map(.input_tokens // 0) | add),
+            cachedInputTokens: ($turns | map(.cached_input_tokens // 0) | add),
+            outputTokens: ($turns | map(.output_tokens // 0) | add),
+            reasoningTokens: ($turns | map(.reasoning_output_tokens // 0) | add),
+            numTurns: ($turns | length)
+          } | .totalTokens = .inputTokens + .outputTokens end' "$out_file" 2> /dev/null)" || usage=""
+      model="$(sed -n 's/^model *= *"\(.*\)"/\1/p' "$HOME/.codex/config.toml" 2> /dev/null | head -n 1)"
+      ;;
+    agy)
+      text="$(jq -r '.response // empty' "$out_file" 2> /dev/null)" || text=""
+      usage="$(jq -c '
+        # agy counts cache reads apart from input_tokens (and leaves them out of total_tokens);
+        # fold them in, so inputTokens includes cached input as it does for codex and claude.
+        (.usage // {}) as $u
+        | {
+            inputTokens: (if $u.input_tokens == null then null else $u.input_tokens + ($u.cache_read_tokens // 0) end),
+            cachedInputTokens: ($u.cache_read_tokens // null),
+            outputTokens: ($u.output_tokens // null),
+            reasoningTokens: ($u.thinking_tokens // null),
+            numTurns: (.num_turns // null)
+          }
+        | .totalTokens = (if .inputTokens != null and .outputTokens != null then .inputTokens + .outputTokens else null end)' \
+        "$out_file" 2> /dev/null)" || usage=""
+      ;;
+  esac
+  if [ -z "${text//[[:space:]]/}" ]; then text="$(cat "$out_file")"; fi
+  [ -n "$usage" ] || usage='{}'
+  printf '%s\n' "$text"
+  echo
+  printf 'CADENCE_USAGE=%s\n' "$(jq -c --argjson d "$duration_ms" --arg a "$agent" --arg m "$model" \
+    '. + {agentCli: $a, durationMs: $d} + (if $m != "" then {model: $m} else {} end) | with_entries(select(.value != null))' \
+    <<< "$usage" 2> /dev/null || printf '{"agentCli":"%s","durationMs":%s}' "$agent" "$duration_ms")"
+}
+
+# Runs the agent with stdout captured for report_run; sets run_code.
+run_agent() {
+  local started ended
+  started="$(date +%s%3N)"
+  set +e
+  "${cmd[@]}" < /dev/null > "$out_file"
+  run_code=$?
+  set -e
+  ended="$(date +%s%3N)"
+  report_run "$((ended - started))"
+}
 
 if [ "$isolation" = "clone" ]; then
   if [ -z "$task_key" ]; then
@@ -72,7 +160,8 @@ if [ "$isolation" != "clone" ]; then
     exit 75
   fi
   echo "cadence-run: ${task_key:-task} -> $agent in $workspace (shared)" >&2
-  exec "${cmd[@]}" < /dev/null
+  run_agent
+  exit "$run_code"
 fi
 
 # ---- clone: a private checkout per task ----
@@ -111,10 +200,9 @@ else
 fi
 
 log "$task_key -> $agent in $run_dir on $branch"
-set +e
-"${cmd[@]}" < /dev/null
-code=$?
-set -e
+run_agent
+code=$run_code
+
 
 # Keep whatever the agent produced, success or not, on its branch in the workspace repo.
 git add -A

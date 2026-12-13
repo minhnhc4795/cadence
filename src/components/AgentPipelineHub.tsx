@@ -63,11 +63,11 @@ export function AgentPipelineHub({
   const [newlyMintedToken, setNewlyMintedToken] = useState<string | null>(null);
   const [creatingToken, setCreatingToken] = useState(false);
 
-  const [activeCliTab, setActiveCliTab] = useState<AgentCliKind>('claude-code');
+  const [activeCliTab, setActiveCliTab] = useState<AgentCliKind>('agy');
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
   // MCP server settings
-  const [mcpClient, setMcpClient] = useState<McpClientKind>('claude-code');
+  const [mcpClient, setMcpClient] = useState<McpClientKind>('agy');
   const [mcpTarget, setMcpTarget] = useState<McpTarget>('host');
   const mcpUrl = useMemo(() => buildMcpUrl(mcpTarget, origin), [mcpTarget, origin]);
   const mcpSnippet = useMemo(
@@ -81,7 +81,7 @@ export function AgentPipelineHub({
   const [testEvent, setTestEvent] = useState<'assign' | 'progress' | 'complete' | 'create_backlog'>(
     'complete'
   );
-  const [testAgent, setTestAgent] = useState<AgentCliKind>('claude-code');
+  const [testAgent, setTestAgent] = useState<AgentCliKind>('agy');
   const [testTaskKey, setTestTaskKey] = useState<string>(openTasks[0]?.key ?? tasks[0]?.key ?? '');
   const [testStatus, setTestStatus] = useState<TaskStatus>('done');
   const [testTitle, setTestTitle] = useState('Auto-triaged API regression test from local n8n');
@@ -163,7 +163,7 @@ TASK_KEY=$(echo "$TASK_JSON" | jq -r '.task.key')
 PROMPT=$(echo "$TASK_JSON" | jq -r '.prompt')
 
 # 3. Execute Codex CLI locally & push status back in real time
-codex exec --full-auto "$PROMPT" && \\
+codex exec --sandbox workspace-write "$PROMPT" && \\
 curl -sS -X PATCH "${origin}/api/v1/tasks/$TASK_KEY/status" \\
   -H "Authorization: Bearer $CADENCE_TOKEN" \\
   -H "Content-Type: application/json" \\

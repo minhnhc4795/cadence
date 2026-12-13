@@ -46,7 +46,7 @@ export function CreateTaskModal({
   const [type, setType] = useState<TaskType>('story');
   const [storyPoints, setStoryPoints] = useState(3);
   const [sprintId, setSprintId] = useState<string>(defaultSprintId ?? '');
-  const [assigneeId, setAssigneeId] = useState<string>('agent-claude');
+  const [assigneeId, setAssigneeId] = useState<string>('agent-agy');
   const [repoBranch, setRepoBranch] = useState('');
   const [queueImmediately, setQueueImmediately] = useState(false);
   const [submitting, setSubmitting] = useState(false);

@@ -219,6 +219,7 @@ export function useWorkspaceRealtime(enabled: boolean) {
                   sprints: prev.sprints.filter((s) => s.projectId !== projectId),
                   tasks: prev.tasks.filter((t) => t.projectId !== projectId),
                   activities: prev.activities.filter((a) => a.projectId !== projectId),
+                  agentRuns: prev.agentRuns.filter((r) => r.projectId !== projectId),
                   velocityByProject,
                 };
               }
@@ -263,6 +264,13 @@ export function useWorkspaceRealtime(enabled: boolean) {
                 return {
                   ...prev,
                   activities: [msg.payload, ...prev.activities].slice(0, 300),
+                };
+              }
+              case 'run:recorded': {
+                if (prev.agentRuns.some((r) => r.id === msg.payload.id)) return prev;
+                return {
+                  ...prev,
+                  agentRuns: [msg.payload, ...prev.agentRuns].slice(0, 2000),
                 };
               }
               case 'tokens:updated':

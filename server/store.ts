@@ -3,6 +3,7 @@ import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import type {
   ActivityEvent,
   AgentCliKind,
+  AgentRun,
   AgentRunMeta,
   ApiTokenPublic,
   PipelineState,
@@ -49,6 +50,8 @@ export interface SprintPatch {
 }
 
 const ACTIVITY_LIMIT = 300;
+/** Runs in the workspace snapshot: enough for the Agent Usage view's 90-day window on a busy board. */
+const AGENT_RUN_LIMIT = 2000;
 /** Ids and issue keys only ever contain these characters; anything else cannot match a row. */
 const REF_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 
@@ -191,6 +194,67 @@ const toActivity = (r: Row): ActivityEvent => ({
   ...(r.task_key ? { taskKey: r.task_key } : {}),
   ...(r.task_id ? { taskId: r.task_id } : {}),
   ...(r.details ? { details: r.details } : {}),
+});
+
+/** bigint and numeric columns may arrive as strings; null stays absent. */
+const optNumber = (value: unknown): number | undefined => {
+  if (value === null || value === undefined || value === '') return undefined;
+  const num = Number(value);
+  return Number.isFinite(num) ? num : undefined;
+};
+
+const toAgentRun = (r: Row): AgentRun => {
+  const run: AgentRun = {
+    id: r.id,
+    projectId: r.project_id,
+    taskId: r.task_id ?? null,
+    taskKey: r.task_key,
+    agentCli: r.agent_cli,
+    outcome: r.outcome,
+    finishedAt: r.finished_at,
+  };
+  const optional: Partial<AgentRun> = {
+    exitCode: optNumber(r.exit_code),
+    workflowRunId: r.workflow_run_id ?? undefined,
+    branch: r.branch ?? undefined,
+    model: r.model ?? undefined,
+    startedAt: r.started_at ?? undefined,
+    durationMs: optNumber(r.duration_ms),
+    inputTokens: optNumber(r.input_tokens),
+    cachedInputTokens: optNumber(r.cached_input_tokens),
+    outputTokens: optNumber(r.output_tokens),
+    reasoningTokens: optNumber(r.reasoning_tokens),
+    totalTokens: optNumber(r.total_tokens),
+    costUsd: optNumber(r.cost_usd),
+    numTurns: optNumber(r.num_turns),
+  };
+  for (const [key, value] of Object.entries(optional)) {
+    if (value !== undefined) (run as unknown as Record<string, unknown>)[key] = value;
+  }
+  return run;
+};
+
+const fromAgentRun = (a: AgentRun): Row => ({
+  id: a.id,
+  project_id: a.projectId,
+  task_id: a.taskId,
+  task_key: a.taskKey,
+  agent_cli: a.agentCli,
+  outcome: a.outcome,
+  exit_code: a.exitCode ?? null,
+  workflow_run_id: a.workflowRunId ?? null,
+  branch: a.branch ?? null,
+  model: a.model ?? null,
+  started_at: a.startedAt ?? null,
+  finished_at: a.finishedAt,
+  duration_ms: a.durationMs ?? null,
+  input_tokens: a.inputTokens ?? null,
+  cached_input_tokens: a.cachedInputTokens ?? null,
+  output_tokens: a.outputTokens ?? null,
+  reasoning_tokens: a.reasoningTokens ?? null,
+  total_tokens: a.totalTokens ?? null,
+  cost_usd: a.costUsd ?? null,
+  num_turns: a.numTurns ?? null,
 });
 
 const fromActivity = (a: ActivityEvent): Row => ({
@@ -624,6 +688,27 @@ export class WorkspaceStore {
     return event;
   }
 
+  // ---- Agent run telemetry ----
+  public async recordAgentRun(input: Omit<AgentRun, 'id'>): Promise<AgentRun> {
+    const run: AgentRun = { ...input, id: shortId('run') };
+    const rows = must(await this.db.from('agent_runs').insert(fromAgentRun(run)).select('*'), 'Record agent run');
+    return rows[0] ? toAgentRun(rows[0]) : run;
+  }
+
+  public async listAgentRuns(options: { projectId?: string; taskRef?: string; limit?: number } = {}): Promise<AgentRun[]> {
+    let query = this.db
+      .from('agent_runs')
+      .select('*')
+      .order('finished_at', { ascending: false })
+      .limit(Math.min(Math.max(options.limit ?? AGENT_RUN_LIMIT, 1), AGENT_RUN_LIMIT));
+    if (options.projectId) query = query.eq('project_id', options.projectId);
+    if (options.taskRef) {
+      if (!REF_PATTERN.test(options.taskRef)) return [];
+      query = query.or(`task_id.eq.${options.taskRef.toLowerCase()},task_key.eq.${options.taskRef.toUpperCase()}`);
+    }
+    return must(await query, 'List agent runs').map(toAgentRun);
+  }
+
   // ---- Aggregates ----
   public async getVelocity(projectId: string): Promise<VelocitySnapshot> {
     const [sprints, tasks] = await Promise.all([
@@ -634,7 +719,7 @@ export class WorkspaceStore {
   }
 
   public async getWorkspaceState(): Promise<WorkspaceState> {
-    const [projects, sprintRows, tasks, activityRows, tokens] = await Promise.all([
+    const [projects, sprintRows, tasks, activityRows, tokens, agentRuns] = await Promise.all([
       this.listProjects(),
       this.db.from('sprints').select('*').order('start_date').then((r) => must(r, 'List sprints')),
       this.listTasks(),
@@ -645,6 +730,7 @@ export class WorkspaceStore {
         .limit(ACTIVITY_LIMIT)
         .then((r) => must(r, 'List activity')),
       this.getPublicTokens(),
+      this.listAgentRuns(),
     ]);
     const rawSprints: Sprint[] = sprintRows.map(toSprint);
 
@@ -663,6 +749,7 @@ export class WorkspaceStore {
       sprints: hydrateSprints(rawSprints, tasks),
       tasks,
       activities: activityRows.map(toActivity),
+      agentRuns,
       velocityByProject,
       tokens,
       envTokenConfigured: Boolean(process.env.AGENT_API_TOKEN?.trim()),

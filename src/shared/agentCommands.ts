@@ -28,7 +28,7 @@ export function buildCliCommand(agentCli: AgentCliKind, task: Task, baseUrl: str
 
   switch (agentCli) {
     case 'codex':
-      return `codex exec --full-auto "${safePrompt}" && ${statusCallback}`;
+      return `codex exec --sandbox workspace-write "${safePrompt}" && ${statusCallback}`;
     case 'claude-code':
       return `claude -p "${safePrompt}" --allowedTools "Bash,Edit,Read,Write" && ${statusCallback}`;
     case 'agy':
@@ -161,7 +161,9 @@ export function buildN8nWorkflowJson(
           sendBody: true,
           specifyBody: 'json',
           jsonBody:
-            '={{ JSON.stringify({ event: $json.code === 0 ? "complete" : "failed", taskKey: $("Claim Dispatched Task").item.json.task.key, agentCli: $("Claim Dispatched Task").item.json.agentCli, status: "in_review", repoBranch: (String($json.stdout || "").match(/^CADENCE_BRANCH=(\\S+)$/m) || [])[1], summary: String(($json.code === 0 ? $json.stdout : ($json.stderr || $json.stdout || $json.error)) || "Agent execution finished").slice(-600), exitCode: $json.code ?? 1 }) }}',
+            // cadence-run ends stdout with CADENCE_USAGE=<json> (telemetry, sent as `usage`) and, in
+            // clone mode, CADENCE_BRANCH=<branch>; the summary is the agent's answer without them.
+            '={{ JSON.stringify({ event: $json.code === 0 ? "complete" : "failed", taskKey: $("Claim Dispatched Task").item.json.task.key, agentCli: $("Claim Dispatched Task").item.json.agentCli, status: "in_review", repoBranch: (String($json.stdout || "").match(/^CADENCE_BRANCH=(\\S+)$/m) || [])[1], usage: (String($json.stdout || "").match(/^CADENCE_USAGE=(\\{.*\\})$/m) || [])[1], summary: String(String($json.stdout || "").replace(/^CADENCE_[A-Z]+=.*$/gm, "").trim() || $json.stderr || ($json.error && ($json.error.message || $json.error)) || $json.message || ($json.code === undefined ? "The SSH step returned no result: check the SSH credential (host cadence-agent-worker, port 2222, user agent)" : "Agent execution finished")).slice(-600), exitCode: $json.code ?? 1 }) }}',
           options: {},
         },
         id: 'http-report',

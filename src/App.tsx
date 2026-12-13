@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   FolderKanban,
+  Gauge,
   Kanban,
   ListTodo,
   Menu,
@@ -12,6 +13,7 @@ import {
   X,
 } from 'lucide-react';
 import { AgentPipelineHub } from './components/AgentPipelineHub.tsx';
+import { AgentUsageView } from './components/AgentUsageView.tsx';
 import { BacklogSprintsView } from './components/BacklogSprintsView.tsx';
 import { CreateTaskModal } from './components/CreateTaskModal.tsx';
 import { ProjectModal } from './components/ProjectModal.tsx';
@@ -22,7 +24,7 @@ import { VelocityView } from './components/VelocityView.tsx';
 import { setSessionToken, useWorkspaceRealtime, workspaceApi } from './lib/api.ts';
 import type { Project, Task, TaskStatus } from './shared/types.ts';
 
-type ViewId = 'projects' | 'board' | 'backlog' | 'velocity' | 'agents';
+type ViewId = 'projects' | 'board' | 'backlog' | 'velocity' | 'usage' | 'agents';
 
 const SELECTED_PROJECT_STORAGE_KEY = 'cadence:selected-project';
 
@@ -39,6 +41,7 @@ const NAV_ITEMS: { id: ViewId; label: string; icon: typeof Kanban }[] = [
   { id: 'board', label: 'Active Sprint', icon: Kanban },
   { id: 'backlog', label: 'Backlog & Sprints', icon: ListTodo },
   { id: 'velocity', label: 'Velocity & Insights', icon: Activity },
+  { id: 'usage', label: 'Agent Usage', icon: Gauge },
   { id: 'agents', label: 'Agent & n8n Pipelines', icon: Terminal },
 ];
 
@@ -116,6 +119,7 @@ export default function App() {
         .filter((a) => a.projectId === currentProjectId || a.projectId === null)
         .slice(0, 60),
       velocity: state.velocityByProject[currentProjectId] ?? null,
+      agentRuns: state.agentRuns.filter((r) => r.projectId === currentProjectId),
     };
   }, [state, currentProjectId]);
 
@@ -500,6 +504,14 @@ export default function App() {
                 />
               )}
 
+              {activeView === 'usage' && (
+                <AgentUsageView
+                  runs={projectData.agentRuns}
+                  tasks={projectData.tasks}
+                  darkMode={darkMode}
+                  onSelectTask={setSelectedTaskId}
+                />
+              )}
             </>
           )}
         </main>
@@ -510,6 +522,7 @@ export default function App() {
         task={selectedTask}
         sprints={projectData?.sprints ?? []}
         members={state?.members ?? []}
+        runs={selectedTask && state ? state.agentRuns.filter((r) => r.taskId === selectedTask.id) : []}
         onClose={() => setSelectedTaskId(null)}
         onSave={async (taskId, patch) => {
           await workspaceApi.updateTask(taskId, patch);

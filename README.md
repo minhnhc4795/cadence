@@ -138,12 +138,21 @@ n8n ──claim──► cadence-dashboard
 
 3. In n8n, create an **SSH Private Key** credential named `Cadence Agent Worker`: host `cadence-agent-worker`, port `2222`, user `agent`, and the contents of `config/n8n_ed25519` as the private key. Create a **Header Auth** credential named `Cadence API Token` with name `Authorization` and value `Bearer <Agent API Token>` (n8n blocks `{{ $env }}` in expressions). Then import the workflow downloaded from **Agent & n8n Pipelines**.
 
-The SSH node reports the exit code to Cadence: `0` marks the task `complete` (In Review), anything else marks it `failed`. `cadence-run` runs one task at a time, and a run that is claimed while another is running waits up to `CADENCE_LOCK_WAIT` seconds. To change the CLI flags, set `CODEX_ARGS`, `CLAUDE_ARGS` and `AGY_ARGS`. `agy` runs with `--dangerously-skip-permissions` by default, because in headless mode it otherwise denies every tool that needs approval. To test the worker by hand:
+The SSH node reports the exit code to Cadence: `0` marks the task `complete` (In Review), anything else marks it `failed`. Tasks run in parallel, with the same CLI or different ones: by default (`CADENCE_ISOLATION=clone`) `cadence-run` gives each task its own clone of the workspace repo on the `agent_runs` volume, on the task's branch or `agent/<TASK-KEY>`, starting from the workspace's current `HEAD` (so commit what the agents should see). When the agent exits, `cadence-run` commits what changed and pushes the branch back to the workspace repo, prints `CADENCE_BRANCH=<branch>` (n8n stores it on the task), and removes the clone. A failed run keeps its clone, and the next run of that task continues in it. The same task never runs twice at once. Set `CADENCE_ISOLATION=shared` to run in `/workspace` itself, one task at a time; runs without a task key and workspaces that are not git repos always do that. To change the CLI flags, set `CODEX_ARGS`, `CLAUDE_ARGS` and `AGY_ARGS`. `agy` runs with `--dangerously-skip-permissions` by default, because in headless mode it otherwise denies every tool that needs approval. To test the worker by hand:
 
 ```sh
 ssh -i config/n8n_ed25519 -p 2222 agent@localhost
 printf %s 'Say hello' | base64 | ssh -i config/n8n_ed25519 -p 2222 agent@localhost cadence-run claude-code
 ```
+
+## Usage telemetry
+
+Every agent run is recorded in the `agent_runs` table and shown in **Agent Usage** (per project), with totals in the task drawer:
+
+- `cadence-run` runs each CLI with JSON output (`claude --output-format json`, `codex exec --json`, `agy --output-format json`), prints the agent's answer as before, then one line `CADENCE_USAGE={...}` with input, cached, output and reasoning tokens, turns, wall-clock `durationMs`, the model when known and `costUsd` when the CLI reports one (only Claude Code does).
+- The n8n report node sends that line as `usage` with the `complete` or `failed` event, and strips `CADENCE_*` lines from the summary. Cadence stores one row per finished run, failed runs and runs without usage included. A value the CLI does not report stays empty instead of 0.
+- **Agent Usage** shows runs and success rate, tokens, reported cost and run time for 7, 30 or 90 days. It also has tokens per day by CLI, a table per CLI, usage per task, and the latest runs, and exports the runs as CSV. It updates live.
+- `GET /api/v1/runs` (query: `project`, `task`, `agentCli`, `limit`) and the MCP tool `cadence_list_agent_runs` return the runs with totals.
 
 ## MCP server
 
@@ -159,6 +168,7 @@ Every tool calls the `/api/v1` API, so MCP writes are validated the same way, sh
 | `cadence_create_task`, `cadence_update_task`, `cadence_delete_task` | Create, change and delete tasks |
 | `cadence_list_sprints`, `cadence_create_sprint`, `cadence_update_sprint` | Plan, start and complete sprints |
 | `cadence_get_velocity` | Velocity and burndown of a project |
+| `cadence_list_agent_runs` | Agent run usage: tokens, duration, outcome, cost |
 
 **Agent & n8n Pipelines → MCP Server Settings** shows ready-to-copy settings for Claude Code, Codex, Agy and n8n's MCP Client Tool node, with the right URL for where the client runs. They fill in a token you just created on that page.
 

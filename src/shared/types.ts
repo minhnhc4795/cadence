@@ -31,6 +31,42 @@ export interface AgentRunMeta {
   summary?: string;
   exitCode?: number;
   workflowRunId?: string;
+  usage?: AgentRunUsage;
+}
+
+/**
+ * What one agent CLI run consumed, as cadence-run reads it from the CLI's JSON output.
+ * A field the CLI does not report is absent, never 0 (Codex and agy report no cost).
+ */
+export interface AgentRunUsage {
+  durationMs?: number;
+  inputTokens?: number;
+  /** Part of inputTokens served from the prompt cache. */
+  cachedInputTokens?: number;
+  outputTokens?: number;
+  /** Thinking / reasoning tokens, when reported separately from outputTokens. */
+  reasoningTokens?: number;
+  totalTokens?: number;
+  costUsd?: number;
+  numTurns?: number;
+  model?: string;
+}
+
+export type AgentRunOutcome = 'succeeded' | 'failed';
+
+/** One reported agent run: the telemetry record behind the Agent Usage view. */
+export interface AgentRun extends AgentRunUsage {
+  id: string;
+  projectId: string;
+  taskId: string | null;
+  taskKey: string;
+  agentCli: AgentCliKind;
+  outcome: AgentRunOutcome;
+  exitCode?: number;
+  workflowRunId?: string;
+  branch?: string;
+  startedAt?: string;
+  finishedAt: string;
 }
 
 export interface Task {
@@ -146,6 +182,8 @@ export interface WorkspaceState {
   sprints: Sprint[];
   tasks: Task[];
   activities: ActivityEvent[];
+  /** Most recent agent runs, newest first (capped server-side). */
+  agentRuns: AgentRun[];
   velocityByProject: Record<string, VelocitySnapshot>;
   tokens: ApiTokenPublic[];
   envTokenConfigured: boolean;
@@ -167,4 +205,5 @@ export type RealtimeMessage =
   | { type: 'sprint:created'; payload: ProjectScopedPayload & { sprint: Sprint } }
   | { type: 'sprint:updated'; payload: ProjectScopedPayload & { sprint: Sprint; sprints: Sprint[]; tasks: Task[] } }
   | { type: 'activity:created'; payload: ActivityEvent }
+  | { type: 'run:recorded'; payload: AgentRun }
   | { type: 'tokens:updated'; payload: ApiTokenPublic[] };
