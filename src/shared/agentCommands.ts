@@ -19,10 +19,16 @@ const cleanPromptText = (text: string) =>
  * The Dev runner's prompt. A ticket sent back by Bug Police or QC carries its open findings,
  * most severe first, so the run fixes those on the same branch before anything else.
  */
-export function buildAgentPrompt(task: Task, openFindings: ReviewFinding[] = []): string {
+export function buildAgentPrompt(
+  task: Task,
+  openFindings: ReviewFinding[] = [],
+  epic?: Pick<Task, 'key' | 'title'> | null
+): string {
   const clean = cleanPromptText;
   const parts = [
     `Implement ${clean(task.key)}: ${clean(task.title)}.`,
+    // The epic is context for naming and scope only; the ticket's own criteria decide what to build.
+    epic ? `It is part of epic ${clean(epic.key)}: ${clean(epic.title)}; stay within this ticket's scope.` : '',
     task.description ? `Requirements: ${clean(task.description)}` : '',
     task.repoBranch ? `Work on branch: ${clean(task.repoBranch)}.` : '',
     findingsPrompt(openFindings),

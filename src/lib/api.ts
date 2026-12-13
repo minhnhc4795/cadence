@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
   AgentCliKind,
   ApiTokenPublic,
+  EpicState,
   PipelineState,
   Project,
   RealtimeMessage,
@@ -75,6 +76,10 @@ export const workspaceApi = {
     labels?: string[];
     repoBranch?: string;
     pipelineState?: PipelineState;
+    /** Id of the epic the ticket belongs to. */
+    parentId?: string | null;
+    /** For type epic: defaults to idea. */
+    epicState?: EpicState;
   }) =>
     apiFetch<{ task: Task }>('/api/workspace/tasks', {
       method: 'POST',
@@ -95,6 +100,8 @@ export const workspaceApi = {
       repoBranch: string;
       prUrl: string;
       pipelineState: PipelineState;
+      parentId: string | null;
+      epicState: EpicState;
     }>
   ) =>
     apiFetch<{ task: Task }>(`/api/workspace/tasks/${encodeURIComponent(idOrKey)}`, {

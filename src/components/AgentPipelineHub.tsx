@@ -77,7 +77,7 @@ export function AgentPipelineHub({
   const workerMcpEnv = useMemo(() => buildWorkerMcpEnv(newlyMintedToken), [newlyMintedToken]);
 
   // Live Pipeline Event Tester state
-  const openTasks = useMemo(() => tasks.filter((t) => t.status !== 'done'), [tasks]);
+  const openTasks = useMemo(() => tasks.filter((t) => t.status !== 'done' && t.type !== 'epic'), [tasks]);
   const [testEvent, setTestEvent] = useState<'assign' | 'progress' | 'complete' | 'create_backlog'>(
     'complete'
   );

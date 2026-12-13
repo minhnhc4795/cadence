@@ -1,7 +1,16 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import type { TeamMember } from '../src/shared/types.ts';
-import { LABEL_GROUPS, LABELS, MAX_LABEL_LENGTH, MAX_LABELS, TASK_STATUSES, TASK_STATUS_IDS } from '../src/shared/workflow.ts';
+import {
+  EPIC_STATES,
+  EPIC_STATE_IDS,
+  LABEL_GROUPS,
+  LABELS,
+  MAX_LABEL_LENGTH,
+  MAX_LABELS,
+  TASK_STATUSES,
+  TASK_STATUS_IDS,
+} from '../src/shared/workflow.ts';
 
 /**
  * Cadence MCP server. Every tool calls the dashboard's own /api/v1 REST API with the caller's
@@ -26,6 +35,9 @@ const status = z
 const labelGuide = LABEL_GROUPS.map(
   (g) => `${g.title} (${g.rule}): ${LABELS.filter((l) => l.group === g.id).map((l) => l.id).join(', ')}`
 ).join('. ');
+const epicState = z
+  .enum(EPIC_STATE_IDS)
+  .describe('Epic lifecycle: ' + EPIC_STATES.map((s) => `${s.id} (${s.description} Next: ${s.handledBy}.)`).join('; '));
 const priority = z.enum(['low', 'medium', 'high', 'urgent']);
 const taskType = z.enum(['story', 'bug', 'task', 'chore']);
 const agentCli = z.enum(['codex', 'claude-code', 'agy']);
@@ -61,7 +73,15 @@ const taskFields = {
     .nullable()
     .optional()
     .describe('Issue key of the ticket this bug was found in (e.g. a QC defect found on sprint-<N> after merge); null clears it.'),
+  epic: z
+    .string()
+    .max(64)
+    .nullable()
+    .optional()
+    .describe('Issue key of the epic this ticket belongs to (from cadence_list_epics); null removes it from its epic.'),
 };
+
+const labels = taskFields.labels;
 
 const severity = z.enum(['low', 'medium', 'high', 'urgent']);
 const finding = z.object({
@@ -90,7 +110,10 @@ export function createCadenceMcpServer(ctx: CadenceMcpContext): McpServer {
         'Start with cadence_list_projects. Tasks without sprintId go to the backlog. ' +
         `Tasks move through ${TASK_STATUS_IDS.join(' -> ')}. ` +
         'Use cadence_list_members for assignee ids, or pass agentCli to assign an agent CLI. ' +
-        'Bug Police and QC record their results with cadence_add_review, which moves the ticket; read them with cadence_list_reviews.',
+        'Bug Police and QC record their results with cadence_add_review, which moves the ticket; read them with cadence_list_reviews. ' +
+        'Epics hold the product vision above the stories: a human logs a rough idea (epicState idea), the PO shapes it and sets it active, ' +
+        'the BA splits an active epic into 1-3 AU backlog stories created with epic set to its key. ' +
+        'Use cadence_list_epics / cadence_get_epic / cadence_create_epic / cadence_update_epic; cadence_list_tasks leaves epics out.',
     }
   );
 
@@ -191,6 +214,8 @@ export function createCadenceMcpServer(ctx: CadenceMcpContext): McpServer {
         status: status.optional(),
         pipelineState: pipelineState.optional(),
         agentCli: agentCli.optional().describe('Only tasks assigned to this agent CLI.'),
+        type: z.enum(['story', 'bug', 'task', 'chore', 'epic']).optional().describe('Only this type. Epics are left out unless type is epic.'),
+        epic: z.string().max(64).optional().describe('Only the tickets of this epic (issue key).'),
         label: z
           .array(z.string().min(1))
           .optional()
@@ -254,6 +279,80 @@ export function createCadenceMcpServer(ctx: CadenceMcpContext): McpServer {
     },
     ({ idOrKey, agentCli: cli }) =>
       run(() => api('DELETE', `/tasks/${encodeURIComponent(idOrKey)}`, { body: cli ? { agentCli: cli } : {} }))
+  );
+
+  // ---- Epics ----
+  server.registerTool(
+    'cadence_list_epics',
+    {
+      title: 'List epics',
+      description:
+        'List epics, oldest first, with progress (delivered / total tickets and points) and their tickets. ' +
+        'PO: state idea is the inbox of raw notes to shape. BA: state active are the epics to split into stories.',
+      inputSchema: {
+        project: projectRef.optional(),
+        state: z.array(z.enum(EPIC_STATE_IDS)).optional().describe('Only epics in these states; default all.'),
+      },
+      annotations: readOnly,
+    },
+    (args) => run(() => api('GET', '/epics', { query: args }))
+  );
+
+  server.registerTool(
+    'cadence_get_epic',
+    {
+      title: 'Get epic',
+      description: 'Read one epic with its full description, progress and every ticket under it.',
+      inputSchema: { idOrKey: z.string().min(1) },
+      annotations: readOnly,
+    },
+    ({ idOrKey }) => run(() => api('GET', `/epics/${encodeURIComponent(idOrKey)}`))
+  );
+
+  server.registerTool(
+    'cadence_create_epic',
+    {
+      title: 'Create epic',
+      description:
+        'Create an epic: a goal above the stories. It is never in a sprint and never dispatched; its stories are. Defaults: epicState idea, priority medium.',
+      inputSchema: {
+        project: projectRef.optional(),
+        title: z.string().min(1).max(180),
+        description: z
+          .string()
+          .max(8000)
+          .optional()
+          .describe('Markdown: problem / vision, scope, out of scope, success criteria, open questions. Max 8000 chars.'),
+        priority: priority.optional(),
+        epicState: epicState.optional(),
+        labels: labels.optional(),
+        agentCli: agentCli.optional().describe('Credited in the activity feed.'),
+      },
+      annotations: write,
+    },
+    (args) => run(() => api('POST', '/epics', { body: args }))
+  );
+
+  server.registerTool(
+    'cadence_update_epic',
+    {
+      title: 'Update epic',
+      description:
+        'Update an epic: rewrite its description (vision, scope, success criteria), change priority or labels, or move it ' +
+        'idea -> active (PO accepted), -> done (every story delivered and criteria met) or -> rejected (say why in the description). ' +
+        'To attach a story, use cadence_update_task with epic set to this key.',
+      inputSchema: {
+        idOrKey: z.string().min(1).describe('Issue key of the epic (e.g. CAD-40) or id.'),
+        title: z.string().min(1).max(180).optional(),
+        description: z.string().max(8000).optional(),
+        priority: priority.optional(),
+        epicState: epicState.optional(),
+        labels: labels.optional(),
+        agentCli: agentCli.optional(),
+      },
+      annotations: { ...write, idempotentHint: true },
+    },
+    ({ idOrKey, ...patch }) => run(() => api('PATCH', `/tasks/${encodeURIComponent(idOrKey)}`, { body: patch }))
   );
 
   // ---- Sprints ----

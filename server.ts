@@ -10,6 +10,7 @@ import { buildAgentPrompt, buildCliCommand, buildN8nWorkflowJson } from './src/s
 import type {
   AgentCliKind,
   AgentRunUsage,
+  EpicState,
   FindingSeverity,
   FindingState,
   PipelineState,
@@ -37,12 +38,16 @@ import {
 } from './server/store.ts';
 import {
   DEFAULT_TASK_STATUS,
+  EPIC_STATE_IDS,
+  EPIC_STATE_LABELS,
   MAX_LABEL_LENGTH,
   MAX_LABELS,
   STATUS_LABELS,
   TASK_STATUS_IDS,
   dispatchBlocker,
+  epicProgress,
   isDelivered,
+  isEpicState,
   labelDef,
 } from './src/shared/workflow.ts';
 
@@ -52,7 +57,10 @@ const PORT = 3000;
 const REALTIME_SESSION_COOKIE = 'cadence_realtime_session';
 const VALID_STATUSES = new Set<TaskStatus>(TASK_STATUS_IDS);
 const VALID_PRIORITIES = new Set<TaskPriority>(['low', 'medium', 'high', 'urgent']);
-const VALID_TYPES = new Set<TaskType>(['story', 'bug', 'task', 'chore']);
+const VALID_TYPES = new Set<TaskType>(['story', 'bug', 'task', 'chore', 'epic']);
+/** A ticket's description; an epic carries the PO's vision, scope and success criteria, so it may be longer. */
+const MAX_DESCRIPTION = 2000;
+const MAX_EPIC_DESCRIPTION = 8000;
 const VALID_AGENTS = new Set<AgentCliKind>(['codex', 'claude-code', 'agy']);
 const VALID_PIPELINE_STATES = new Set<PipelineState>([
   'idle',
@@ -455,9 +463,12 @@ async function startServer() {
       endpoints: [
         { method: 'GET', path: '/api/v1/projects', description: 'List projects' },
         { method: 'POST', path: '/api/v1/projects', description: 'Create a project (key, name, description)' },
-        { method: 'GET', path: '/api/v1/tasks', description: 'List tasks (query: project, sprintId, status, agentCli, pipelineState, label (prefix - to exclude), backlog=true)' },
-        { method: 'GET', path: '/api/v1/tasks/:idOrKey', description: 'Read a task by ID or issue key (e.g. CAD-106), with its project (repoPath included)' },
-        { method: 'POST', path: '/api/v1/tasks', description: 'Create a backlog or sprint task in a project' },
+        { method: 'GET', path: '/api/v1/tasks', description: 'List tasks, epics excluded (query: project, sprintId, status, agentCli, pipelineState, label (prefix - to exclude), backlog=true, type, epic=<key> for its tickets)' },
+        { method: 'GET', path: '/api/v1/tasks/:idOrKey', description: 'Read a task by ID or issue key (e.g. CAD-106), with its project (repoPath included) and its epic' },
+        { method: 'GET', path: '/api/v1/epics', description: 'List epics, oldest first, with progress and tickets (query: project, state=idea|active|done|rejected)' },
+        { method: 'GET', path: '/api/v1/epics/:idOrKey', description: 'Read an epic with its tickets and progress' },
+        { method: 'POST', path: '/api/v1/epics', description: 'Create an epic (title, description, priority, epicState default idea, labels)' },
+        { method: 'POST', path: '/api/v1/tasks', description: 'Create a backlog or sprint task in a project (epic: key of its epic)' },
         { method: 'PATCH', path: '/api/v1/tasks/:idOrKey', description: 'Update any task fields' },
         { method: 'PATCH', path: '/api/v1/tasks/:idOrKey/status', description: 'Fast status update for CLI agents' },
         { method: 'GET', path: '/api/v1/tasks/:idOrKey/reviews', description: 'Audit and QC reviews of a task with their findings, and its open findings' },
@@ -606,6 +617,45 @@ async function startServer() {
     return source.id;
   }
 
+  /** Resolves the epic a ticket belongs to (key or id) within a project; empty means none. */
+  async function epicRef(value: unknown, projectId: string): Promise<string | null> {
+    const ref = sanitizeString(value, 64);
+    if (!ref) return null;
+    const epic = await store.findTask(ref);
+    if (!epic) throw new HttpError(400, `Epic '${ref}' does not exist.`);
+    if (epic.type !== 'epic') throw new HttpError(400, `${epic.key} is a ${epic.type}, not an epic.`);
+    if (epic.projectId !== projectId) throw new HttpError(400, 'The epic belongs to another project.');
+    if (epic.epicState === 'rejected') throw new HttpError(400, `Epic ${epic.key} was rejected; reopen it first.`);
+    return epic.id;
+  }
+
+  /** The parent epic named in a request body: `epic`, `parentId` or `parent`. undefined = not given. */
+  function epicRefOf(body: any): unknown {
+    if (!body) return undefined;
+    return body.epic !== undefined ? body.epic : body.parentId !== undefined ? body.parentId : body.parent;
+  }
+
+  /** An epic with its live progress and a compact list of its tickets. */
+  function epicView(epic: Task, projectTasks: Task[]) {
+    const children = projectTasks
+      .filter((t) => t.parentId === epic.id)
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    return {
+      ...epic,
+      progress: epicProgress(epic.id, projectTasks),
+      children: children.map((c) => ({
+        id: c.id,
+        key: c.key,
+        title: c.title,
+        type: c.type,
+        status: c.status,
+        storyPoints: c.storyPoints,
+        sprintId: c.sprintId,
+        labels: c.labels,
+      })),
+    };
+  }
+
   /**
    * Agents move a ticket past or back from review only on the record of a review:
    * in_review -> ready_to_merge needs the latest audit and QC to pass; leaving in_review or
@@ -685,6 +735,7 @@ async function startServer() {
   async function handleCreateReview(req: Request, res: Response, idOrKey: string, actor: Actor) {
     const task = await store.findTask(idOrKey);
     if (!task) throw new HttpError(404, `Task '${idOrKey}' not found.`);
+    if (task.type === 'epic') throw new HttpError(400, `${task.key} is an epic; review its stories' branches instead.`);
 
     const kind = req.body?.kind as ReviewKind;
     if (!VALID_REVIEW_KINDS.has(kind)) throw new HttpError(400, 'kind must be "audit" (Bug Police) or "qc" (QC).');
@@ -843,9 +894,27 @@ async function startServer() {
   async function handleCreateTask(req: Request, res: Response, actor: Actor) {
     const title = sanitizeString(req.body?.title, 180);
     if (!title) throw new HttpError(400, 'Task title is required (max 180 chars).');
+    const type: TaskType = VALID_TYPES.has(req.body?.type) ? req.body.type : 'task';
+    const isEpicType = type === 'epic';
 
     // A sprint pins the project; otherwise the request must name one.
     const sprintRef = sanitizeString(req.body?.sprintId, 64);
+    if (isEpicType) {
+      if (sprintRef) throw new HttpError(400, 'An epic is never in a sprint; put its stories in the sprint instead.');
+      if (req.body?.pipelineState !== undefined && req.body.pipelineState !== 'idle') {
+        throw new HttpError(400, 'An epic is never dispatched; queue its stories instead.');
+      }
+      if (epicRefOf(req.body)) throw new HttpError(400, 'An epic cannot belong to another epic.');
+    } else if (req.body?.epicState !== undefined) {
+      throw new HttpError(400, 'epicState is only for tasks of type epic.');
+    }
+    let epicState: EpicState | undefined;
+    if (isEpicType) {
+      if (req.body?.epicState !== undefined && !isEpicState(req.body.epicState)) {
+        throw new HttpError(400, `Invalid epicState. Use one of: ${EPIC_STATE_IDS.join(', ')}.`);
+      }
+      epicState = req.body?.epicState ?? 'idea';
+    }
     const sprint = sprintRef ? await store.getSprint(sprintRef) : null;
     if (sprintRef && !sprint) throw new HttpError(400, 'Target sprint does not exist.');
     const project = sprint
@@ -860,37 +929,46 @@ async function startServer() {
     if (typeof req.body?.assigneeId === 'string' && req.body.assigneeId.trim()) {
       const member = store.getMemberById(req.body.assigneeId.trim());
       if (member) assigneeId = member.id;
-    } else if (VALID_AGENTS.has(req.body?.agentCli)) {
+    } else if (!isEpicType && VALID_AGENTS.has(req.body?.agentCli)) {
+      // agentCli credits the caller; on an epic it does not make the agent its owner.
       const agent = store.getMemberByAgentCli(req.body.agentCli);
       if (agent) assigneeId = agent.id;
     }
 
     const task = await store.createTask(projectId, {
       title,
-      description: sanitizeString(req.body?.description, 2000),
-      status: parseStatus(req.body?.status) ?? DEFAULT_TASK_STATUS,
+      description: sanitizeString(req.body?.description, isEpicType ? MAX_EPIC_DESCRIPTION : MAX_DESCRIPTION),
+      // An epic's lifecycle is epicState; its status column stays at backlog.
+      status: isEpicType ? DEFAULT_TASK_STATUS : parseStatus(req.body?.status) ?? DEFAULT_TASK_STATUS,
       priority: VALID_PRIORITIES.has(req.body?.priority) ? req.body.priority : 'medium',
-      type: VALID_TYPES.has(req.body?.type) ? req.body.type : 'task',
-      storyPoints: parseStoryPoints(req.body?.storyPoints) ?? 3,
+      type,
+      storyPoints: isEpicType ? 0 : parseStoryPoints(req.body?.storyPoints) ?? 3,
       sprintId: sprint?.id ?? null,
       assigneeId,
       labels: sanitizeLabels(req.body?.labels),
-      repoBranch: sanitizeString(req.body?.repoBranch, 100),
-      prUrl: sanitizeSafeUrl(req.body?.prUrl),
-      pipelineState: VALID_PIPELINE_STATES.has(req.body?.pipelineState) ? req.body.pipelineState : 'idle',
-      foundInTaskId: await foundInRef(req.body?.foundIn ?? req.body?.foundInTaskId, projectId),
+      repoBranch: isEpicType ? '' : sanitizeString(req.body?.repoBranch, 100),
+      prUrl: isEpicType ? '' : sanitizeSafeUrl(req.body?.prUrl),
+      pipelineState: !isEpicType && VALID_PIPELINE_STATES.has(req.body?.pipelineState) ? req.body.pipelineState : 'idle',
+      foundInTaskId: isEpicType ? null : await foundInRef(req.body?.foundIn ?? req.body?.foundInTaskId, projectId),
+      parentId: isEpicType ? null : await epicRef(epicRefOf(req.body), projectId),
+      epicState,
     });
 
     const velocity = await broadcastTask('task:created', task);
+    const parent = task.parentId ? await store.findTask(task.parentId) : null;
     await recordActivity({
       projectId,
       actorName: actor.name,
       actorKind: actor.kind,
       agentCli: actor.agentCli,
-      action: `Created ${task.key}${task.sprintId ? '' : ' in Backlog'}`,
+      action: isEpicType
+        ? epicState === 'idea'
+          ? `Logged idea ${task.key}`
+          : `Created epic ${task.key} (${EPIC_STATE_LABELS[epicState!]})`
+        : `Created ${task.key}${task.sprintId ? '' : ' in Backlog'}${parent ? ` under ${parent.key}` : ''}`,
       taskKey: task.key,
       taskId: task.id,
-      details: `${task.title} (${task.storyPoints} pts)`,
+      details: isEpicType ? task.title : `${task.title} (${task.storyPoints} pts)`,
     });
 
     const created = shouldDispatch(null, task, actor) ? await dispatchToN8n(task, actor) : task;
@@ -900,6 +978,28 @@ async function startServer() {
   async function handleUpdateTask(req: Request, res: Response, idOrKey: string, actor: Actor) {
     const existing = await store.findTask(idOrKey);
     if (!existing) throw new HttpError(404, `Task '${idOrKey}' not found.`);
+    const wasEpic = existing.type === 'epic';
+
+    if (req.body?.type !== undefined && req.body.type !== existing.type && (wasEpic || req.body.type === 'epic')) {
+      throw new HttpError(
+        400,
+        wasEpic
+          ? 'An epic cannot become another type. Reject it, or move its stories and delete it.'
+          : 'A ticket cannot become an epic. Create an epic and set this ticket\'s epic to it.'
+      );
+    }
+    if (wasEpic) {
+      if (req.body?.status !== undefined && parseStatus(req.body.status) !== existing.status) {
+        throw new HttpError(400, `An epic has no delivery status; set epicState (${EPIC_STATE_IDS.join(', ')}).`);
+      }
+      if (req.body?.sprintId) throw new HttpError(400, 'An epic is never in a sprint; put its stories in the sprint instead.');
+      if (req.body?.pipelineState !== undefined && req.body.pipelineState !== 'idle') {
+        throw new HttpError(400, 'An epic is never dispatched; queue its stories instead.');
+      }
+      if (epicRefOf(req.body)) throw new HttpError(400, 'An epic cannot belong to another epic.');
+    } else if (req.body?.epicState !== undefined) {
+      throw new HttpError(400, 'epicState is only for tasks of type epic.');
+    }
 
     const patch: TaskPatch = {};
     if (req.body?.title !== undefined) {
@@ -908,9 +1008,25 @@ async function startServer() {
       patch.title = title;
     }
     if (req.body?.description !== undefined) {
-      patch.description = sanitizeString(req.body.description, 2000);
+      patch.description = sanitizeString(req.body.description, wasEpic ? MAX_EPIC_DESCRIPTION : MAX_DESCRIPTION);
     }
-    if (req.body?.status !== undefined) {
+    if (wasEpic && req.body?.epicState !== undefined) {
+      if (!isEpicState(req.body.epicState)) {
+        throw new HttpError(400, `Invalid epicState. Use one of: ${EPIC_STATE_IDS.join(', ')}.`);
+      }
+      patch.epicState = req.body.epicState;
+    }
+    if (!wasEpic && epicRefOf(req.body) !== undefined) {
+      const ref = epicRefOf(req.body);
+      // Re-sending the current epic (the dashboard saves every field) is not a change, even if it was rejected since.
+      patch.parentId =
+        ref === null || ref === ''
+          ? null
+          : ref === existing.parentId
+            ? existing.parentId
+            : await epicRef(ref, existing.projectId);
+    }
+    if (req.body?.status !== undefined && !wasEpic) {
       const status = parseStatus(req.body.status);
       if (!status) throw new HttpError(400, `Invalid status value. Use one of: ${TASK_STATUS_IDS.join(', ')}.`);
       patch.status = status;
@@ -923,7 +1039,7 @@ async function startServer() {
       if (!VALID_TYPES.has(req.body.type)) throw new HttpError(400, 'Invalid task type.');
       patch.type = req.body.type;
     }
-    if (req.body?.storyPoints !== undefined) {
+    if (req.body?.storyPoints !== undefined && !wasEpic) {
       const pts = parseStoryPoints(req.body.storyPoints);
       if (pts === undefined) throw new HttpError(400, 'Story points must be a number between 0 and 40.');
       patch.storyPoints = pts;
@@ -943,7 +1059,7 @@ async function startServer() {
         if (!member) throw new HttpError(400, 'Target assignee does not exist.');
         patch.assigneeId = member.id;
       }
-    } else if (VALID_AGENTS.has(req.body?.agentCli)) {
+    } else if (!wasEpic && VALID_AGENTS.has(req.body?.agentCli)) {
       const agent = store.getMemberByAgentCli(req.body.agentCli);
       if (agent) patch.assigneeId = agent.id;
     }
@@ -986,9 +1102,22 @@ async function startServer() {
 
     const velocity = await broadcastTask('task:updated', updated);
 
-    if (existing.status !== updated.status || existing.pipelineState !== updated.pipelineState || summary) {
+    const epicStateChanged = wasEpic && existing.epicState !== updated.epicState;
+    const parentChanged = (existing.parentId ?? null) !== (updated.parentId ?? null);
+    if (
+      existing.status !== updated.status ||
+      existing.pipelineState !== updated.pipelineState ||
+      summary ||
+      epicStateChanged ||
+      parentChanged
+    ) {
       let action = `Updated ${updated.key}`;
-      if (existing.status !== updated.status) {
+      if (epicStateChanged && updated.epicState) {
+        action = `Moved epic ${updated.key} to ${EPIC_STATE_LABELS[updated.epicState]}`;
+      } else if (parentChanged) {
+        const parent = updated.parentId ? await store.findTask(updated.parentId) : null;
+        action = parent ? `Added ${updated.key} to epic ${parent.key}` : `Removed ${updated.key} from its epic`;
+      } else if (existing.status !== updated.status) {
         action =
           updated.status === 'done'
             ? `Completed ${updated.key} (+${updated.storyPoints} pts)`
@@ -1014,8 +1143,14 @@ async function startServer() {
 
   async function handleDeleteTask(req: Request, res: Response, actor: Actor) {
     const existing = await store.findTask(req.params.idOrKey);
+    const orphans = existing?.type === 'epic' ? await store.listChildren(existing.id) : [];
     const deleted = existing ? await store.deleteTask(existing.id) : null;
     if (!deleted) throw new HttpError(404, 'Task not found.');
+    // The database unlinked the epic's tickets (ON DELETE SET NULL); tell the clients.
+    for (const child of orphans) {
+      const { parentId: _gone, ...unlinked } = child;
+      await broadcastTask('task:updated', { ...unlinked, parentId: null });
+    }
 
     const velocity = await store.getVelocity(deleted.projectId);
     broadcast({ type: 'task:deleted', payload: { projectId: deleted.projectId, taskId: deleted.id, velocity } });
@@ -1150,6 +1285,7 @@ async function startServer() {
 
     const existing = await store.findTask(taskKeyOrId);
     if (!existing) throw new HttpError(404, `Task '${taskKeyOrId}' not found.`);
+    if (existing.type === 'epic') throw new HttpError(400, `${existing.key} is an epic; pipeline events go to its stories.`);
 
     const summary = sanitizeString(req.body?.summary, 600);
     const prUrl = sanitizeSafeUrl(req.body?.prUrl);
@@ -1367,7 +1503,20 @@ async function startServer() {
   app.get('/api/v1/tasks', requireExternalAgentAuth, route(async (req, res) => {
     const project = await resolveProject(req, { required: false, fallbackToOnly: false });
     let tasks = await store.listTasks(project?.id);
-    const { sprintId, status, agentCli, pipelineState, backlog, label } = req.query;
+    const { sprintId, status, agentCli, pipelineState, backlog, label, type, epic } = req.query;
+
+    // Epics are not delivery tickets: they are listed only when asked for (type=epic, or /epics),
+    // so a BA or SM reading the backlog never picks one up as a story.
+    if (typeof type === 'string' && VALID_TYPES.has(type as TaskType)) {
+      tasks = tasks.filter((t) => t.type === type);
+    } else {
+      tasks = tasks.filter((t) => t.type !== 'epic');
+    }
+    if (typeof epic === 'string' && epic.trim()) {
+      const parent = await store.findTask(epic.trim());
+      if (!parent || parent.type !== 'epic') throw new HttpError(404, `Epic '${epic.trim()}' not found.`);
+      tasks = tasks.filter((t) => t.parentId === parent.id);
+    }
 
     if (backlog === 'true') {
       tasks = tasks.filter((t) => t.sprintId === null);
@@ -1405,8 +1554,50 @@ async function startServer() {
     const task = await store.findTask(req.params.idOrKey);
     if (!task) throw new HttpError(404, `Task '${req.params.idOrKey}' not found.`);
     // The project rides along so the agent worker can pick the repo to clone (cadence-run).
-    const [project, openFindings] = await Promise.all([store.findProject(task.projectId), store.openFindings(task.id)]);
-    res.json({ task, project, openFindings });
+    const [project, openFindings, parent] = await Promise.all([
+      store.findProject(task.projectId),
+      store.openFindings(task.id),
+      task.parentId ? store.findTask(task.parentId) : Promise.resolve(null),
+    ]);
+    if (task.type === 'epic') {
+      const children = await store.listChildren(task.id);
+      res.json({ task: epicView(task, children), project, openFindings });
+      return;
+    }
+    res.json({
+      task,
+      project,
+      openFindings,
+      ...(parent ? { epic: { id: parent.id, key: parent.key, title: parent.title, epicState: parent.epicState, description: parent.description } } : {}),
+    });
+  }));
+
+  // ---- Epics: ideas for the PO, the vision the BA splits into stories ----
+  app.get('/api/v1/epics', requireExternalAgentAuth, route(async (req, res) => {
+    const project = await resolveProject(req, { required: false, fallbackToOnly: false });
+    const tasks = await store.listTasks(project?.id);
+    const wanted = (Array.isArray(req.query.state) ? req.query.state : [req.query.state])
+      .filter((v): v is string => typeof v === 'string')
+      .flatMap((v) => v.split(','))
+      .map((v) => v.trim())
+      .filter(isEpicState);
+    const epics = tasks
+      .filter((t) => t.type === 'epic' && (wanted.length === 0 || wanted.includes(t.epicState!)))
+      .reverse() // oldest first: the PO works the inbox in the order it was written
+      .map((epic) => epicView(epic, tasks.filter((t) => t.projectId === epic.projectId)));
+    res.json({ count: epics.length, epics });
+  }));
+
+  app.get('/api/v1/epics/:idOrKey', requireExternalAgentAuth, route(async (req, res) => {
+    const epic = await store.findTask(req.params.idOrKey);
+    if (!epic || epic.type !== 'epic') throw new HttpError(404, `Epic '${req.params.idOrKey}' not found.`);
+    const [project, children] = await Promise.all([store.findProject(epic.projectId), store.listChildren(epic.id)]);
+    res.json({ epic: { ...epicView(epic, children), children }, project });
+  }));
+
+  app.post('/api/v1/epics', requireExternalAgentAuth, route((req, res) => {
+    req.body = { ...(req.body ?? {}), type: 'epic' };
+    return handleCreateTask(req, res, agentActor(req, 'External Agent API'));
   }));
 
   app.get('/api/v1/tasks/:idOrKey/reviews', requireExternalAgentAuth, route(async (req, res) => {
@@ -1482,6 +1673,13 @@ async function startServer() {
     const workflowRunId = sanitizeString(req.body?.workflowRunId, 60) || undefined;
     const project = await resolveProject(req, { required: false, fallbackToOnly: false });
 
+    if (taskRef) {
+      const target = await store.findTask(taskRef);
+      if (target?.type === 'epic') {
+        res.json({ claimed: false, task: null, reason: `${target.key} is an epic; claim one of its stories.` });
+        return;
+      }
+    }
     const claimed = await store.claimNextQueuedTask({ projectId: project?.id, agentCli, taskRef, workflowRunId });
     if (!claimed) {
       res.json({ claimed: false, task: null });
@@ -1490,7 +1688,10 @@ async function startServer() {
 
     const baseUrl = getBaseUrl(req);
     // A ticket back from review carries its open findings into the Dev runner's prompt.
-    const openFindings = await store.openFindings(claimed.task.id);
+    const [openFindings, epic] = await Promise.all([
+      store.openFindings(claimed.task.id),
+      claimed.task.parentId ? store.findTask(claimed.task.parentId) : Promise.resolve(null),
+    ]);
     await broadcastTask('task:updated', claimed.task);
     await recordActivity({
       projectId: claimed.task.projectId,
@@ -1507,7 +1708,7 @@ async function startServer() {
       claimed: true,
       agentCli: claimed.agentCli,
       task: claimed.task,
-      prompt: buildAgentPrompt(claimed.task, openFindings),
+      prompt: buildAgentPrompt(claimed.task, openFindings, epic),
       cliCommand: buildCliCommand(claimed.agentCli, claimed.task, baseUrl),
       openFindings,
     });

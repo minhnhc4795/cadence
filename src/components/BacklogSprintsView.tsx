@@ -70,7 +70,12 @@ export function BacklogSprintsView({
     [sprints]
   );
 
-  const backlogTasks = useMemo(() => tasks.filter((t) => t.sprintId === null), [tasks]);
+  // Epics live in the Epics view; the backlog holds the tickets.
+  const backlogTasks = useMemo(() => tasks.filter((t) => t.sprintId === null && t.type !== 'epic'), [tasks]);
+  const epicKeys = useMemo(
+    () => new Map(tasks.filter((t) => t.type === 'epic').map((t) => [t.id, t])),
+    [tasks]
+  );
 
   function toggleSection(id: string) {
     setCollapsed((prev) => ({ ...prev, [id]: !prev[id] }));
@@ -116,6 +121,14 @@ export function BacklogSprintsView({
           <span className="truncate font-medium text-slate-900 hover:text-blue-600 dark:text-slate-100 dark:hover:text-blue-400">
             {task.title}
           </span>
+          {task.parentId && epicKeys.get(task.parentId) && (
+            <span
+              title={`Epic: ${epicKeys.get(task.parentId)!.title}`}
+              className="hidden shrink-0 rounded bg-violet-50 px-1.5 py-0.5 font-mono text-[10px] font-medium text-violet-700 md:inline dark:bg-violet-950/50 dark:text-violet-300"
+            >
+              {epicKeys.get(task.parentId)!.key}
+            </span>
+          )}
           <LabelChips labels={task.labels} className="hidden shrink-0 flex-nowrap xl:flex" />
         </button>
 

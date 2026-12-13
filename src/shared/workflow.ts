@@ -1,4 +1,4 @@
-import type { Task, TaskStatus } from './types.ts';
+import type { EpicState, Task, TaskStatus } from './types.ts';
 
 /**
  * The delivery workflow: seven statuses, one per hand-off between the automations
@@ -116,6 +116,105 @@ export function isSprintReadyToClose(sprintTasks: Pick<Task, 'status'>[]): boole
   return sprintTasks.length > 0 && sprintTasks.every((t) => isDelivered(t.status));
 }
 
+// ---- Epics ----
+
+/**
+ * An epic is the vision above the stories: a human (or anyone) logs a rough idea, the PO turns it
+ * into an epic with scope and success criteria, and the BA splits it into 1–3 AU stories that point
+ * back at it with parentId. Epics have this lifecycle instead of the seven delivery statuses; they are
+ * never in a sprint, never dispatched, and never count towards velocity.
+ */
+export interface EpicStateDef {
+  id: EpicState;
+  label: string;
+  enteredBy: string;
+  handledBy: string;
+  description: string;
+}
+
+export const EPIC_STATES: readonly EpicStateDef[] = [
+  {
+    id: 'idea',
+    label: 'Idea',
+    enteredBy: 'Human / anyone (quick add)',
+    handledBy: 'PO (next morning)',
+    description:
+      'Raw note: a direction, not a spec. The PO writes the vision, scope, out-of-scope and success criteria, then makes it active or rejects it.',
+  },
+  {
+    id: 'active',
+    label: 'Active',
+    enteredBy: 'PO',
+    handledBy: 'BA (09:30)',
+    description: 'Accepted by the PO. The BA splits it into 1–3 AU backlog stories with parentId set to this epic.',
+  },
+  {
+    id: 'done',
+    label: 'Done',
+    enteredBy: 'PO / Human',
+    handledBy: '(archive)',
+    description: 'Every story delivered and the success criteria met.',
+  },
+  {
+    id: 'rejected',
+    label: 'Rejected',
+    enteredBy: 'PO / Human',
+    handledBy: '(archive)',
+    description: 'Declined; the PO records why in the description.',
+  },
+];
+
+export const EPIC_STATE_IDS = EPIC_STATES.map((s) => s.id) as [EpicState, ...EpicState[]];
+
+export const EPIC_STATE_LABELS = Object.fromEntries(EPIC_STATES.map((s) => [s.id, s.label])) as Record<
+  EpicState,
+  string
+>;
+
+export function isEpicState(value: unknown): value is EpicState {
+  return typeof value === 'string' && (EPIC_STATE_IDS as string[]).includes(value);
+}
+
+export const isEpic = (task: Pick<Task, 'type'>) => task.type === 'epic';
+
+export interface EpicProgress {
+  /** Child tickets of the epic. */
+  total: number;
+  /** Children in ready_to_release or done. */
+  delivered: number;
+  /** Children still in backlog (not refined yet). */
+  inBacklog: number;
+  points: number;
+  deliveredPoints: number;
+  /** 0–100 by points, or by count when no child has points. */
+  percent: number;
+  /** The epic has children and every one is delivered. */
+  allDelivered: boolean;
+}
+
+/** Progress of an epic from its children (`tasks` may hold the whole project). */
+export function epicProgress(epicId: string, tasks: Pick<Task, 'parentId' | 'status' | 'storyPoints'>[]): EpicProgress {
+  const children = tasks.filter((t) => t.parentId === epicId);
+  const delivered = children.filter((t) => isDelivered(t.status));
+  const points = children.reduce((s, t) => s + t.storyPoints, 0);
+  const deliveredPoints = delivered.reduce((s, t) => s + t.storyPoints, 0);
+  const percent =
+    points > 0
+      ? Math.round((deliveredPoints / points) * 100)
+      : children.length > 0
+        ? Math.round((delivered.length / children.length) * 100)
+        : 0;
+  return {
+    total: children.length,
+    delivered: delivered.length,
+    inBacklog: children.filter((t) => t.status === 'backlog').length,
+    points,
+    deliveredPoints,
+    percent,
+    allDelivered: children.length > 0 && delivered.length === children.length,
+  };
+}
+
 // ---- Labels ----
 
 export type LabelGroupId = 'lane' | 'origin' | 'gate';
@@ -153,7 +252,7 @@ export const LABELS: readonly LabelDef[] = [
   { id: 'docker-sec', group: 'origin', description: 'Finding from Docker Security Monitor (08:30)' },
   { id: 'security', group: 'origin', description: 'CVE, secrets, path traversal, container hardening' },
 
-  { id: 'epic', group: 'gate', description: '≥ 5 AU; SM blocks dispatch until split' },
+  { id: 'epic', group: 'gate', description: 'Story ≥ 5 AU; SM blocks dispatch until split (a real epic is type epic)' },
   { id: 'needs-split', group: 'gate', description: 'BA wrote an Epic Split Proposal; awaiting split into 1–3 AU stories' },
   { id: 'audit-passed', group: 'gate', description: 'Bug Police audited repoBranch: 0 urgent/high' },
   { id: 'audit-blocked', group: 'gate', description: 'Bug Police found a severe bug / CONSTITUTION.md violation; blocks merge' },

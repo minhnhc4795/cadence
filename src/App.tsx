@@ -4,6 +4,7 @@ import {
   FolderKanban,
   Gauge,
   Kanban,
+  Lightbulb,
   ListTodo,
   Menu,
   Moon,
@@ -16,6 +17,8 @@ import { AgentPipelineHub } from './components/AgentPipelineHub.tsx';
 import { AgentUsageView } from './components/AgentUsageView.tsx';
 import { BacklogSprintsView } from './components/BacklogSprintsView.tsx';
 import { CreateTaskModal } from './components/CreateTaskModal.tsx';
+import { EpicDrawer } from './components/EpicDrawer.tsx';
+import { EpicsView } from './components/EpicsView.tsx';
 import { ProjectModal } from './components/ProjectModal.tsx';
 import { ProjectSwitcher } from './components/ProjectSwitcher.tsx';
 import { ProjectsView } from './components/ProjectsView.tsx';
@@ -23,10 +26,10 @@ import { SprintBoardView } from './components/SprintBoardView.tsx';
 import { TaskDrawer } from './components/TaskDrawer.tsx';
 import { VelocityView } from './components/VelocityView.tsx';
 import { setSessionToken, useWorkspaceRealtime, workspaceApi } from './lib/api.ts';
-import type { Project, Task, TaskStatus } from './shared/types.ts';
+import type { Project, Task, TaskStatus, TaskType } from './shared/types.ts';
 import { DEFAULT_TASK_STATUS, isDelivered } from './shared/workflow.ts';
 
-type ViewId = 'projects' | 'board' | 'backlog' | 'velocity' | 'usage' | 'agents';
+type ViewId = 'projects' | 'board' | 'backlog' | 'epics' | 'velocity' | 'usage' | 'agents';
 
 const SELECTED_PROJECT_STORAGE_KEY = 'cadence:selected-project';
 
@@ -42,6 +45,7 @@ const NAV_ITEMS: { id: ViewId; label: string; icon: typeof Kanban }[] = [
   { id: 'projects', label: 'Projects', icon: FolderKanban },
   { id: 'board', label: 'Active Sprint', icon: Kanban },
   { id: 'backlog', label: 'Backlog & Sprints', icon: ListTodo },
+  { id: 'epics', label: 'Epics & Ideas', icon: Lightbulb },
   { id: 'velocity', label: 'Velocity & Insights', icon: Activity },
   { id: 'usage', label: 'Agent Usage', icon: Gauge },
   { id: 'agents', label: 'Agent & n8n Pipelines', icon: Terminal },
@@ -68,6 +72,8 @@ export default function App() {
     open: boolean;
     sprintId: string | null;
     status: TaskStatus;
+    parentId?: string | null;
+    type?: TaskType;
   }>({ open: false, sprintId: null, status: DEFAULT_TASK_STATUS });
 
   useEffect(() => {
@@ -134,6 +140,9 @@ export default function App() {
     () => (selectedTaskId && state ? state.tasks.find((t) => t.id === selectedTaskId) ?? null : null),
     [selectedTaskId, state]
   );
+
+  const projectEpics = useMemo(() => projectData?.tasks.filter((t) => t.type === 'epic') ?? [], [projectData]);
+  const ideaCount = useMemo(() => projectEpics.filter((t) => t.epicState === 'idea').length, [projectEpics]);
 
   const queuedCount = useMemo(
     () => projectData?.tasks.filter((t) => t.pipelineState === 'queued' && !isDelivered(t.status)).length ?? 0,
@@ -279,6 +288,14 @@ export default function App() {
                     {queuedCount}
                   </span>
                 )}
+                {item.id === 'epics' && ideaCount > 0 && (
+                  <span
+                    className="font-mono text-xs tabular-nums text-amber-600 dark:text-amber-400"
+                    title={`${ideaCount} idea${ideaCount === 1 ? '' : 's'} waiting for the PO`}
+                  >
+                    {ideaCount}
+                  </span>
+                )}
               </button>
             );
           })}
@@ -360,8 +377,9 @@ export default function App() {
               onClick={() =>
                 setCreateModalState({
                   open: true,
-                  sprintId: activeView === 'backlog' ? null : activeSprint?.id ?? null,
+                  sprintId: activeView === 'backlog' || activeView === 'epics' ? null : activeSprint?.id ?? null,
                   status: DEFAULT_TASK_STATUS,
+                  type: activeView === 'epics' ? 'epic' : undefined,
                 })
               }
               className="inline-flex whitespace-nowrap shrink-0 items-center gap-1.5 rounded-lg bg-blue-600 px-4 py-2 text-xs font-medium text-white transition-colors hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
@@ -477,6 +495,26 @@ export default function App() {
                 />
               )}
 
+              {activeView === 'epics' && (
+                <EpicsView
+                  tasks={projectData.tasks}
+                  onSelectTask={setSelectedTaskId}
+                  onLogIdea={async ({ title, description, priority }) => {
+                    await workspaceApi.createTask({
+                      projectId: currentProjectId!,
+                      title,
+                      description,
+                      priority,
+                      type: 'epic',
+                      epicState: 'idea',
+                    });
+                  }}
+                  onOpenCreateEpic={() =>
+                    setCreateModalState({ open: true, sprintId: null, status: DEFAULT_TASK_STATUS, type: 'epic' })
+                  }
+                />
+              )}
+
               {activeView === 'velocity' && projectData.velocity && (
                 <VelocityView
                   velocity={projectData.velocity}
@@ -499,8 +537,25 @@ export default function App() {
       </div>
 
       {/* Modals & Drawers */}
+      {selectedTask?.type === 'epic' && (
+        <EpicDrawer
+          epic={selectedTask}
+          tasks={projectData?.tasks ?? []}
+          onOpenTask={setSelectedTaskId}
+          onAddStory={(epicId) =>
+            setCreateModalState({ open: true, sprintId: null, status: DEFAULT_TASK_STATUS, parentId: epicId, type: 'story' })
+          }
+          onClose={() => setSelectedTaskId(null)}
+          onSave={async (epicId, patch) => {
+            await workspaceApi.updateTask(epicId, patch);
+          }}
+          onDelete={async (epicId) => {
+            await workspaceApi.deleteTask(epicId);
+          }}
+        />
+      )}
       <TaskDrawer
-        task={selectedTask}
+        task={selectedTask?.type === 'epic' ? null : selectedTask}
         sprints={projectData?.sprints ?? []}
         members={state?.members ?? []}
         runs={selectedTask && state ? state.agentRuns.filter((r) => r.taskId === selectedTask.id) : []}
@@ -520,12 +575,15 @@ export default function App() {
       />
 
       <CreateTaskModal
-        key={`${createModalState.open}-${createModalState.sprintId}-${createModalState.status}`}
+        key={`${createModalState.open}-${createModalState.sprintId}-${createModalState.status}-${createModalState.parentId ?? ''}-${createModalState.type ?? ''}`}
         open={createModalState.open}
         defaultSprintId={createModalState.sprintId}
         defaultStatus={createModalState.status}
+        defaultParentId={createModalState.parentId ?? null}
+        defaultType={createModalState.type}
         sprints={projectData?.sprints ?? []}
         members={state?.members ?? []}
+        epics={projectEpics}
         onClose={() => setCreateModalState((prev) => ({ ...prev, open: false }))}
         onCreate={async (payload) => {
           if (!currentProjectId) return;

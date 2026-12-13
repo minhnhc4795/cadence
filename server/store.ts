@@ -6,6 +6,7 @@ import type {
   AgentRun,
   AgentRunMeta,
   ApiTokenPublic,
+  EpicState,
   FindingSeverity,
   FindingState,
   PipelineState,
@@ -45,6 +46,8 @@ export interface TaskPatch {
   pipelineState?: PipelineState;
   lastAgentRun?: AgentRunMeta;
   foundInTaskId?: string | null;
+  parentId?: string | null;
+  epicState?: EpicState;
 }
 
 export type TaskInput = TaskPatch & { title: string };
@@ -193,6 +196,8 @@ const toTask = (r: Row): Task => ({
   pipelineState: r.pipeline_state,
   ...(r.last_agent_run ? { lastAgentRun: r.last_agent_run } : {}),
   ...(r.found_in_task_id ? { foundInTaskId: r.found_in_task_id } : {}),
+  ...(r.parent_id ? { parentId: r.parent_id } : {}),
+  ...(r.epic_state ? { epicState: r.epic_state } : {}),
   createdAt: r.created_at,
   updatedAt: r.updated_at,
   completedAt: r.completed_at,
@@ -216,6 +221,8 @@ const fromTask = (t: Task): Row => ({
   pipeline_state: t.pipelineState,
   last_agent_run: t.lastAgentRun ?? null,
   found_in_task_id: t.foundInTaskId ?? null,
+  parent_id: t.parentId ?? null,
+  epic_state: t.epicState ?? null,
   created_at: t.createdAt,
   updated_at: t.updatedAt,
   completed_at: t.completedAt,
@@ -371,6 +378,8 @@ function taskPatchToRow(patch: TaskPatch): Row {
   if (patch.pipelineState !== undefined) row.pipeline_state = patch.pipelineState;
   if (patch.lastAgentRun !== undefined) row.last_agent_run = patch.lastAgentRun;
   if (patch.foundInTaskId !== undefined) row.found_in_task_id = patch.foundInTaskId;
+  if (patch.parentId !== undefined) row.parent_id = patch.parentId;
+  if (patch.epicState !== undefined) row.epic_state = patch.epicState;
   return row;
 }
 
@@ -591,6 +600,14 @@ export class WorkspaceStore {
     return rows[0] ? toTask(rows[0]) : null;
   }
 
+  /** Tickets whose epic is `epicId`, oldest first. */
+  public async listChildren(epicId: string): Promise<Task[]> {
+    return must(
+      await this.db.from('tasks').select('*').eq('parent_id', epicId).order('created_at'),
+      'List epic children'
+    ).map(toTask);
+  }
+
   public async listTasks(projectId?: string): Promise<Task[]> {
     let query = this.db.from('tasks').select('*').order('created_at', { ascending: false });
     if (projectId) query = query.eq('project_id', projectId);
@@ -622,9 +639,11 @@ export class WorkspaceStore {
       pipelineState: input.pipelineState ?? 'idle',
       ...(input.lastAgentRun ? { lastAgentRun: input.lastAgentRun } : {}),
       ...(input.foundInTaskId ? { foundInTaskId: input.foundInTaskId } : {}),
+      ...(input.parentId ? { parentId: input.parentId } : {}),
+      ...(input.epicState ? { epicState: input.epicState } : {}),
       createdAt: nowIso,
       updatedAt: nowIso,
-      completedAt: isDelivered(status) ? nowIso : null,
+      completedAt: (input.epicState ? input.epicState === 'done' : isDelivered(status)) ? nowIso : null,
     };
     const row = must(await this.db.from('tasks').insert(fromTask(task)).select('*').single(), 'Create task');
     return toTask(row);
@@ -641,6 +660,11 @@ export class WorkspaceStore {
           ? previous.completedAt
           : nowIso
         : null;
+    }
+    if (patch.epicState !== undefined) {
+      // An epic's completedAt marks when it was closed as done.
+      row.completed_at =
+        patch.epicState === 'done' ? (previous?.epicState === 'done' ? previous.completedAt : nowIso) : null;
     }
     const rows = must(await this.db.from('tasks').update(row).eq('id', id).select('*'), 'Update task');
     return rows[0] ? toTask(rows[0]) : null;

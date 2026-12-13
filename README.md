@@ -136,6 +136,43 @@ A finding stays on its ticket when it must be fixed on that branch before the me
 
 Agents are gated on the reviews: an API or MCP move from `in_review` to `ready_to_merge` needs a passing audit and QC. A move back from `in_review` or `ready_to_merge` needs open findings or the `merge-conflict` label. The dashboard user is not gated. Set `CADENCE_REVIEW_GATE=false` to turn the gate off.
 
+## Epics and ideas: the vision above the stories
+
+An **epic** is a task of type `epic` (migration `0007`). Its stories point back at it with `parentId`. An epic has its own lifecycle, `epicState`, instead of the seven statuses:
+
+| `epicState` | Moved in by | Picked up by | Meaning |
+| --- | --- | --- | --- |
+| `idea` | Human / anyone (quick add) | PO (next morning) | A raw note: a direction, not a spec |
+| `active` | PO | BA (09:30) | The PO wrote the vision, scope, out-of-scope and success criteria; the BA splits it into 1–3 AU stories |
+| `done` | PO / Human | — | Every story delivered and the criteria met |
+| `rejected` | PO / Human | — | Declined, with the reason in the description |
+
+- **Epics & Ideas** in the dashboard has a one-line *Log Idea* box and Idea / Active / Done columns. Each epic shows its progress (tickets and points delivered). The epic drawer lists its tickets and has an *Add story* button. The create modal and the task drawer have an **Epic** picker.
+- An epic is never in a sprint, never queued or claimed, takes no reviews or n8n events, and counts toward no velocity. Its description may run to 8000 characters.
+- `GET /api/v1/tasks` and `cadence_list_tasks` **leave epics out**, so a BA or SM reading the backlog never picks one up as a story. Pass `type=epic` to list them, or `epic=CAD-40` for an epic's tickets.
+- `GET /api/v1/epics?state=idea` (`cadence_list_epics`), `GET /api/v1/epics/:key` (`cadence_get_epic`), `POST /api/v1/epics` (`cadence_create_epic`), and `PATCH /api/v1/tasks/:key` with `epicState` (`cadence_update_epic`). To attach a ticket, pass `epic: "CAD-40"` to `cadence_create_task` or `cadence_update_task`.
+- `GET /api/v1/tasks/:key` returns the ticket's `epic`, and the Dev runner's prompt names it for context.
+- The `epic` *label* still marks a story of 5 AU or more that the SM won't dispatch until it is split. A real epic is the `epic` *type*.
+
+### Wiring the PO and BA
+
+The PO and BA prompts live with the automations, not in this repo. To make them read the inbox, add something like this:
+
+```text
+PO (morning), before IMPROVEMENT_ROADMAP.md:
+1. cadence_list_epics { project, state: ["idea"] }: the humans' inbox, oldest first. Ideas outrank the roadmap.
+2. For each idea: read code/runtime as needed, then cadence_update_epic with a description of
+   ## Problem / ## Vision / ## In scope / ## Out of scope / ## Success criteria / ## Open questions
+   and epicState "active". If it is a duplicate or out of product scope, set "rejected" and say why.
+3. Only when the inbox is empty, take the next item from IMPROVEMENT_ROADMAP.md and log it with cadence_create_epic (epicState "active").
+4. For active epics whose progress.allDelivered is true: check the success criteria, then epicState "done".
+
+BA (09:30):
+1. cadence_list_epics { project, state: ["active"] }: epics with no children, or with uncovered scope.
+2. Split each into 1–3 AU stories: cadence_create_task { epic: "<EPIC-KEY>", type: "story", labels: [lane, origin], ... }.
+3. Refine backlog tickets as before (cadence_list_tasks still excludes epics).
+```
+
 ## Dispatch trigger (dashboard → n8n)
 
 The workflow from **Agent & n8n Pipelines** starts with a **Webhook** trigger at `/webhook/cadence-dispatch`. Set `N8N_DISPATCH_WEBHOOK_URL` in `.env` to its production URL (n8n published on the host at 8010: `http://host.docker.internal:8010/webhook/cadence-dispatch`) and activate the workflow. The dashboard then calls it when a task assigned to an agent CLI (Codex CLI, Claude Code, Agy CLI):

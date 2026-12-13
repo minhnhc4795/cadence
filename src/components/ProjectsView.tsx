@@ -30,7 +30,7 @@ export function ProjectsView({
     const byProject = new Map<string, { open: number; done: number; queued: number; activeSprint: Sprint | null; sprintCount: number }>();
     for (const project of projects) {
       const projectSprints = sprints.filter((s) => s.projectId === project.id);
-      const projectTasks = tasks.filter((t) => t.projectId === project.id);
+      const projectTasks = tasks.filter((t) => t.projectId === project.id && t.type !== 'epic');
       byProject.set(project.id, {
         open: projectTasks.filter((t) => !isDelivered(t.status)).length,
         done: projectTasks.filter((t) => isDelivered(t.status)).length,

@@ -20,7 +20,7 @@ import type {
   TaskType,
   TeamMember,
 } from '../shared/types.ts';
-import { DEFAULT_TASK_STATUS, TASK_STATUSES } from '../shared/workflow.ts';
+import { DEFAULT_TASK_STATUS, EPIC_STATE_LABELS, TASK_STATUSES } from '../shared/workflow.ts';
 import { LabelPicker } from './LabelPicker.tsx';
 import { ReviewPanel, type FindingAction } from './ReviewPanel.tsx';
 
@@ -52,6 +52,7 @@ interface TaskDrawerProps {
       prUrl: string;
       labels: string[];
       pipelineState: PipelineState;
+      parentId: string | null;
     }>
   ) => Promise<void>;
   onDelete: (taskId: string) => Promise<void>;
@@ -82,6 +83,7 @@ export function TaskDrawer({
   const [prUrl, setPrUrl] = useState('');
   const [labels, setLabels] = useState<string[]>([]);
   const [pipelineState, setPipelineState] = useState<PipelineState>('idle');
+  const [parentId, setParentId] = useState<string>('');
 
   const [selectedCli, setSelectedCli] = useState<AgentCliKind>('agy');
   const [copiedCmd, setCopiedCmd] = useState(false);
@@ -106,6 +108,7 @@ export function TaskDrawer({
     setPrUrl(task.prUrl);
     setLabels(task.labels);
     setPipelineState(task.pipelineState);
+    setParentId(task.parentId ?? '');
     setConfirmDelete(false);
 
     const assigned = members.find((m) => m.id === task.assigneeId);
@@ -114,6 +117,8 @@ export function TaskDrawer({
 
   if (!task) return null;
 
+  const epics = tasks.filter((t) => t.type === 'epic' && (t.epicState !== 'rejected' || t.id === parentId));
+  const parentEpic = task.parentId ? tasks.find((t) => t.id === task.parentId) : undefined;
   const openFindings = reviews.reduce((n, r) => n + r.findings.filter((f) => f.state === 'open').length, 0);
   const tabClass = (active: boolean) =>
     `-mb-px inline-flex items-center gap-1.5 border-b-2 px-1 pb-2 pt-2.5 text-xs font-medium transition-colors ${
@@ -143,6 +148,7 @@ export function TaskDrawer({
         prUrl: prUrl.trim(),
         labels,
         pipelineState,
+        parentId: parentId || null,
       });
       onClose();
     } finally {
@@ -186,6 +192,19 @@ export function TaskDrawer({
             </span>
             <span aria-hidden="true">·</span>
             <span className="capitalize">{type}</span>
+            {parentEpic && (
+              <>
+                <span aria-hidden="true">·</span>
+                <button
+                  type="button"
+                  onClick={() => onOpenTask(parentEpic.id)}
+                  title={parentEpic.title}
+                  className="max-w-[12rem] truncate font-medium text-blue-600 hover:underline dark:text-blue-400"
+                >
+                  Epic {parentEpic.key}
+                </button>
+              </>
+            )}
             <span aria-hidden="true">·</span>
             <span className="font-mono tabular-nums">
               Updated {new Date(task.updatedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
@@ -260,6 +279,22 @@ export function TaskDrawer({
             <div className="mt-1.5">
               <LabelPicker value={labels} onChange={setLabels} />
             </div>
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-slate-600 dark:text-slate-400">Epic</label>
+            <select
+              value={parentId}
+              onChange={(e) => setParentId(e.target.value)}
+              className="mt-1 w-full rounded-md border border-slate-200 bg-white px-2.5 py-2 text-xs text-slate-900 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+            >
+              <option value="">No epic</option>
+              {epics.map((e) => (
+                <option key={e.id} value={e.id}>
+                  {e.key} · {e.title} ({EPIC_STATE_LABELS[e.epicState ?? 'idea']})
+                </option>
+              ))}
+            </select>
           </div>
 
           <div className="grid grid-cols-2 gap-4 sm:grid-cols-3">

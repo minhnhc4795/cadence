@@ -8,7 +8,10 @@ export type TaskStatus =
   | 'ready_to_release'
   | 'done';
 export type TaskPriority = 'low' | 'medium' | 'high' | 'urgent';
-export type TaskType = 'story' | 'bug' | 'task' | 'chore';
+/** `epic` groups stories under one goal; it is never in a sprint and never dispatched. */
+export type TaskType = 'story' | 'bug' | 'task' | 'chore' | 'epic';
+/** An epic's lifecycle (instead of the seven delivery statuses). Rules live in ./workflow.ts. */
+export type EpicState = 'idea' | 'active' | 'done' | 'rejected';
 export type AgentCliKind = 'codex' | 'claude-code' | 'agy';
 export type AssigneeKind = 'human' | 'agent';
 export type PipelineState = 'idle' | 'queued' | 'claimed' | 'running' | 'completed' | 'failed';
@@ -98,6 +101,10 @@ export interface Task {
   lastAgentRun?: AgentRunMeta;
   /** The ticket whose review found this bug (a finding spun off, or a defect found after merge). */
   foundInTaskId?: string | null;
+  /** The epic this ticket belongs to. Epics themselves have none. */
+  parentId?: string | null;
+  /** Set on epics only: idea (raw note) -> active (PO accepted) -> done, or rejected. */
+  epicState?: EpicState;
   createdAt: string;
   updatedAt: string;
   completedAt: string | null;
