@@ -22,16 +22,19 @@ function chipClass(label: string): string {
   if (def?.group === 'lane') {
     return 'border-blue-200 bg-blue-50 text-blue-800 dark:border-blue-900 dark:bg-blue-950/50 dark:text-blue-300';
   }
+  if (def?.group === 'mode') {
+    return 'border-violet-200 bg-violet-50 text-violet-800 dark:border-violet-900 dark:bg-violet-950/50 dark:text-violet-300';
+  }
   return 'border-slate-200 bg-slate-50 text-slate-700 dark:border-slate-700 dark:bg-slate-800/60 dark:text-slate-300';
 }
 
-/** Read-only label chips, lane first, then origin, gates and custom labels. */
+/** Read-only label chips, lane first, then origin, gates, run mode and custom labels. */
 export function LabelChips({ labels, className = '' }: { labels: string[]; className?: string }) {
   if (labels.length === 0) return null;
-  const order: Record<LabelGroupId, number> = { lane: 0, origin: 1, gate: 2 };
+  const order: Record<LabelGroupId, number> = { lane: 0, origin: 1, gate: 2, mode: 3 };
   const rank = (label: string) => {
     const group = labelDef(label)?.group;
-    return group ? order[group] : 3;
+    return group ? order[group] : 4;
   };
   const sorted = [...labels].sort((a, b) => rank(a) - rank(b));
   return (

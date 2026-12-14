@@ -22,20 +22,20 @@ export const TASK_STATUSES: readonly TaskStatusDef[] = [
     id: 'backlog',
     label: 'Backlog',
     enteredBy: 'PO / SecOps / Bug Police / QC',
-    handledBy: 'BA (09:30)',
+    handledBy: 'BA',
     description: 'New ticket, no TDD acceptance criteria yet.',
   },
   {
     id: 'ready',
     label: 'Ready',
-    enteredBy: 'BA (09:30)',
-    handledBy: 'SM (10:00)',
+    enteredBy: 'BA',
+    handledBy: 'SM',
     description: 'Target files and TDD Red/Green/Refactor refined; ready for a sprint.',
   },
   {
     id: 'in_progress',
     label: 'In Progress',
-    enteredBy: 'SM (10:00) → n8n runner',
+    enteredBy: 'SM → n8n runner',
     handledBy: 'Dev (codex / agy)',
     description: 'In the active sprint (queued → claimed → running), coding on repoBranch.',
   },
@@ -43,22 +43,22 @@ export const TASK_STATUSES: readonly TaskStatusDef[] = [
     id: 'in_review',
     label: 'In Review',
     enteredBy: 'n8n runner (Dev)',
-    handledBy: 'Bug Police (17:00) & QC (18:00)',
+    handledBy: 'Bug Police & QC',
     description: 'TDD, ci.ps1 and repoBranch done; awaiting audit and QC on that branch.',
     sentBack: 'A failing audit or QC review (cadence_add_review) returns it to in_progress with open findings.',
   },
   {
     id: 'ready_to_merge',
     label: 'Ready to Merge',
-    enteredBy: 'QC EOD (18:00)',
-    handledBy: 'Tech Lead (18:30)',
+    enteredBy: 'QC',
+    handledBy: 'Tech Lead',
     description: 'Full CI and AC passed on repoBranch; awaiting merge plan and merge into sprint-<N>.',
     sentBack: 'A failing review, or a merge-conflict label from the Tech Lead, returns it to in_progress.',
   },
   {
     id: 'ready_to_release',
     label: 'Ready to Release',
-    enteredBy: 'Tech Lead (18:30)',
+    enteredBy: 'Tech Lead',
     handledBy: 'Human (release)',
     description: 'Merged --no-ff into sprint-<N> with ci.ps1 green; awaiting sprint-<N> → master.',
   },
@@ -145,7 +145,7 @@ export const EPIC_STATES: readonly EpicStateDef[] = [
     id: 'active',
     label: 'Active',
     enteredBy: 'PO',
-    handledBy: 'BA (09:30)',
+    handledBy: 'BA',
     description: 'Accepted by the PO. The BA splits it into 1–3 AU backlog stories with parentId set to this epic.',
   },
   {
@@ -217,12 +217,14 @@ export function epicProgress(epicId: string, tasks: Pick<Task, 'parentId' | 'sta
 
 // ---- Labels ----
 
-export type LabelGroupId = 'lane' | 'origin' | 'gate';
+export type LabelGroupId = 'lane' | 'origin' | 'gate' | 'mode';
 
 export interface LabelDef {
   id: string;
   group: LabelGroupId;
   description: string;
+  /** The server removes the label when the task enters one of these statuses. */
+  clearedOn?: readonly TaskStatus[];
 }
 
 export interface LabelGroupDef {
@@ -235,6 +237,7 @@ export const LABEL_GROUPS: readonly LabelGroupDef[] = [
   { id: 'lane', title: 'Execution lane', rule: 'Exactly one. SM filters auto-dispatch on it.' },
   { id: 'origin', title: 'Origin & type', rule: 'One or two.' },
   { id: 'gate', title: 'Gate / blocker / SLA', rule: 'Added and removed as the ticket moves.' },
+  { id: 'mode', title: 'Run mode', rule: 'Optional. Changes how the agent CLI runs the task.' },
 ];
 
 export const LABELS: readonly LabelDef[] = [
@@ -248,8 +251,8 @@ export const LABELS: readonly LabelDef[] = [
   { id: 'feature', group: 'origin', description: 'New feature' },
   { id: 'quality', group: 'origin', description: 'Refine / TTS / RAG quality and benchmarks' },
   { id: 'tech-debt', group: 'origin', description: 'Refactor, test coverage, CI/CD' },
-  { id: 'bug-police', group: 'origin', description: 'Bug found by Bug Police (17:00)' },
-  { id: 'qc-defect', group: 'origin', description: 'Defect found by QC EOD (18:00)' },
+  { id: 'bug-police', group: 'origin', description: 'Bug found by Bug Police' },
+  { id: 'qc-defect', group: 'origin', description: 'Defect found by QC' },
   { id: 'docker-sec', group: 'origin', description: 'Finding from Docker Security Monitor (08:30)' },
   { id: 'security', group: 'origin', description: 'CVE, secrets, path traversal, container hardening' },
 
@@ -257,8 +260,17 @@ export const LABELS: readonly LabelDef[] = [
   { id: 'needs-split', group: 'gate', description: 'BA wrote an Epic Split Proposal; awaiting split into 1–3 AU stories' },
   { id: 'audit-passed', group: 'gate', description: 'Bug Police audited repoBranch: 0 urgent/high' },
   { id: 'audit-blocked', group: 'gate', description: 'Bug Police found a severe bug / CONSTITUTION.md violation; blocks merge' },
-  { id: 'merge-conflict', group: 'gate', description: 'Tech Lead hit a complex conflict (merge --abort); needs Dev/Human' },
+  {
+    id: 'merge-conflict',
+    group: 'gate',
+    description: 'Tech Lead hit a complex conflict (merge --abort); needs Dev/Human',
+    // Reaching Ready to Release means the Tech Lead merged it after all.
+    clearedOn: ['ready_to_release', 'done'],
+  },
   { id: 'sla-breach', group: 'gate', description: 'Docker Security finding past its 14-day SLA' },
+
+  // cadence-run reads this id from the task's labels.
+  { id: 'orchestrate', group: 'mode', description: 'Large task: the agent splits it across subagents (agy orchestrator model, codex multi_agent_v2)' },
 ];
 
 export const MAX_LABELS = 6;
@@ -286,6 +298,11 @@ export function labelWarnings(labels: string[]): string[] {
     warnings.push('Both audit-passed and audit-blocked are set.');
   }
   return warnings;
+}
+
+/** The labels a task keeps when it enters this status (see LabelDef.clearedOn). */
+export function labelsOnEntering(status: TaskStatus, labels: string[]): string[] {
+  return labels.filter((l) => !LABEL_MAP.get(l)?.clearedOn?.includes(status));
 }
 
 /** Why an agent run should not be auto-dispatched for these labels, or null if it may be. */

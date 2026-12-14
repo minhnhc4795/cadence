@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
+  AgentCapacity,
   AgentCliKind,
   ApiTokenPublic,
   EpicState,
@@ -48,6 +49,7 @@ export const workspaceApi = {
       method: 'POST',
       body: JSON.stringify({ passcode }),
     }),
+  getCapacity: () => apiFetch<AgentCapacity | null>('/api/workspace/agent-capacity'),
   getState: () => apiFetch<WorkspaceState>('/api/workspace/state'),
   createProject: (payload: { key: string; name: string; description?: string; repoPath?: string }) =>
     apiFetch<{ project: Project }>('/api/workspace/projects', {

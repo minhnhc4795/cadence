@@ -13,6 +13,19 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/* \
  && rm -f /etc/ssh/ssh_host_*
 
+# Browser for Playwright tests: Microsoft Edge (the msedge channel works with every Playwright
+# version) and Xvfb, so headed tests run too. BROWSER=none leaves both out.
+ARG BROWSER=msedge
+RUN if [ "$BROWSER" = "msedge" ]; then \
+      curl -fsSL https://packages.microsoft.com/keys/microsoft.asc -o /usr/share/keyrings/microsoft.asc \
+      && echo 'deb [arch=amd64 signed-by=/usr/share/keyrings/microsoft.asc] https://packages.microsoft.com/repos/edge stable main' \
+           > /etc/apt/sources.list.d/microsoft-edge.list \
+      && apt-get update \
+      && apt-get install -y --no-install-recommends microsoft-edge-stable xvfb xauth fonts-liberation fonts-noto-color-emoji \
+      && rm -rf /var/lib/apt/lists/* \
+      && /opt/microsoft/msedge/msedge --version; \
+    fi
+
 # Rust toolchain for repos that build with cargo (tests, clippy, rustfmt). The toolchain is
 # shared and read-only; each user's crate registry lives in its own CARGO_HOME (~/.cargo).
 # RUST_TOOLCHAIN=none leaves Rust out of the image.
@@ -50,7 +63,7 @@ RUN usermod -l agent -d /home/agent -m node \
 
 COPY sshd_config /etc/ssh/sshd_config
 COPY entrypoint.sh /usr/local/bin/entrypoint.sh
-COPY cadence-run cadence-mcp-setup /usr/local/bin/
+COPY cadence-run cadence-mcp-setup capacity.mjs /usr/local/bin/
 # Scripts may have been checked out with CRLF on Windows.
 RUN sed -i 's/\r$//' /usr/local/bin/entrypoint.sh /usr/local/bin/cadence-run /usr/local/bin/cadence-mcp-setup /etc/ssh/sshd_config \
  && chmod 755 /usr/local/bin/entrypoint.sh /usr/local/bin/cadence-run /usr/local/bin/cadence-mcp-setup

@@ -31,6 +31,9 @@ export function buildAgentPrompt(
     epic ? `It is part of epic ${clean(epic.key)}: ${clean(epic.title)}; stay within this ticket's scope.` : '',
     task.description ? `Requirements: ${clean(task.description)}` : '',
     task.repoBranch ? `Work on branch: ${clean(task.repoBranch)}.` : '',
+    task.labels.includes('merge-conflict')
+      ? 'The Tech Lead returned this ticket for a merge conflict. First identify its sprint via Cadence and the corresponding sprint-<N> branch. Merge origin/sprint-<N> into your task branch, resolve conflicts preserving both changes, and verify the sprint tip is an ancestor of HEAD. Do not rewrite history or push to the sprint branch. Avoid reimplementing completed work. Report any unresolved conflict.'
+      : '',
     findingsPrompt(openFindings),
     'Run tests and summarize modified files before reporting completion.',
   ].filter(Boolean);

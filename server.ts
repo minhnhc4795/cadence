@@ -1,3 +1,4 @@
+import { createRoleBots } from './server/roleBots.ts';
 import crypto from 'node:crypto';
 import http from 'node:http';
 import path from 'node:path';
@@ -8,6 +9,7 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import { createCadenceMcpServer } from './server/mcp.ts';
 import { buildAgentPrompt, buildCliCommand, buildN8nWorkflowJson } from './src/shared/agentCommands.ts';
 import type {
+  AgentCapacity,
   AgentCliKind,
   AgentRunUsage,
   EpicState,
@@ -49,6 +51,7 @@ import {
   isDelivered,
   isEpicState,
   labelDef,
+  labelsOnEntering,
 } from './src/shared/workflow.ts';
 
 dotenv.config();
@@ -169,6 +172,7 @@ function parseRunUsage(value: unknown): AgentRunUsage | undefined {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
   const src = raw as Record<string, unknown>;
   const usage: AgentRunUsage = {};
+  if (src.agentCli === 'agy' || src.agentCli === 'codex') usage.agentCli = src.agentCli;
   const count = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 && v < 1e13 ? Math.round(v) : undefined);
   const intFields = [
     'durationMs',
@@ -188,6 +192,7 @@ function parseRunUsage(value: unknown): AgentRunUsage | undefined {
   }
   const model = sanitizeString(src.model, 80);
   if (model) usage.model = model;
+  if (src.orchestrated === true) usage.orchestrated = true;
   if (usage.totalTokens === undefined && (usage.inputTokens !== undefined || usage.outputTokens !== undefined)) {
     // Reasoning tokens are already inside outputTokens for the CLIs that report them.
     usage.totalTokens = (usage.inputTokens ?? 0) + (usage.outputTokens ?? 0);
@@ -419,6 +424,29 @@ async function startServer() {
     next();
   });
 
+  // Single worker, account-wide snapshot. Accept only numeric capacity data.
+  let capacity: AgentCapacity | null = null;
+  app.post('/api/v1/agent-capacity', requireExternalAgentAuth, (req, res) => {
+    const time = (v: unknown) => typeof v === 'number' && Number.isSafeInteger(v) && v > 0 && v < 1e13 ? v : 0;
+    const readWindow = (w: { remaining?: number; reset?: number } | undefined) => ({
+      remaining: typeof w?.remaining === 'number' && w.remaining >= 0 && w.remaining <= 100 ? w.remaining : null,
+      reset: time(w?.reset) || null,
+    });
+    const read = (cli: keyof AgentCapacity) => {
+      const q = req.body?.[cli];
+      return {
+        short: readWindow(q?.short), week: readWindow(q?.week),
+        checkedAt: Math.min(Date.now(), time(q?.checkedAt)), blockedUntil: time(q?.blockedUntil),
+        active: Number.isSafeInteger(q?.active) && q.active >= 0 ? q.active : 0,
+      };
+    };
+    capacity = { codex: read('codex'), agy: read('agy') };
+    res.sendStatus(204);
+  });
+  app.get('/api/workspace/agent-capacity', requireWorkspaceAccess, (_req, res) => {
+    res.set('Cache-Control', 'no-store').json(capacity);
+  });
+
   // ---- Workspace Auth Status & Login (only enforced if WORKSPACE_PASSCODE env var is set) ----
   app.get('/api/auth/status', (_req, res) => {
     res.json({ passcodeRequired: isPasscodeRequired() });
@@ -488,6 +516,8 @@ async function startServer() {
   });
 
   // ---- Shared Handlers for Mutations (used by both Workspace UI & External Agent API) ----
+  const roleBots = createRoleBots(store);
+
   async function broadcastTask(type: 'task:created' | 'task:updated', task: Task) {
     const velocity = await store.getVelocity(task.projectId);
     broadcast({ type, payload: { projectId: task.projectId, task, velocity } });
@@ -707,6 +737,7 @@ async function startServer() {
       foundInTaskId: source.id,
     });
     await broadcastTask('task:created', task);
+    roleBots.changed(null, task);
     await recordActivity({
       projectId: source.projectId,
       actorName: actor.name,
@@ -820,6 +851,7 @@ async function startServer() {
       await broadcastTask('task:updated', updated);
     }
 
+    roleBots.changed(task, updated, kind === 'audit' && verdict === 'pass');
     const open = kept.length;
     await recordActivity({
       projectId: task.projectId,
@@ -955,6 +987,7 @@ async function startServer() {
     });
 
     const velocity = await broadcastTask('task:created', task);
+    roleBots.changed(null, task);
     const parent = task.parentId ? await store.findTask(task.parentId) : null;
     await recordActivity({
       projectId,
@@ -1080,6 +1113,11 @@ async function startServer() {
     if (patch.status && patch.status !== existing.status && actor.kind !== 'human') {
       await assertReviewGate(existing, patch.status, patch.labels ?? existing.labels);
     }
+    if (patch.status && patch.status !== existing.status) {
+      const labels = patch.labels ?? existing.labels;
+      const kept = labelsOnEntering(patch.status, labels);
+      if (kept.length !== labels.length) patch.labels = kept;
+    }
 
     const summary = sanitizeString(req.body?.summary, 500);
     if (actor.agentCli && (summary || patch.status)) {
@@ -1101,6 +1139,7 @@ async function startServer() {
     if (!updated) throw new HttpError(404, 'Task not found.');
 
     const velocity = await broadcastTask('task:updated', updated);
+    roleBots.changed(existing, updated);
 
     const epicStateChanged = wasEpic && existing.epicState !== updated.epicState;
     const parentChanged = (existing.parentId ?? null) !== (updated.parentId ?? null);
@@ -1226,6 +1265,8 @@ async function startServer() {
     ]);
     broadcast({ type: 'sprint:updated', payload: { projectId, sprint: result.sprint, sprints, tasks, velocity } });
 
+    if (result.started && tasks.some(t => t.sprintId === sprintId && t.status === 'ready')) roleBots.wake(projectId, 'sm');
+
     if (patch.status) {
       const verb = patch.status === 'active' ? 'Started' : patch.status === 'completed' ? 'Completed' : 'Updated';
       await recordActivity({
@@ -1271,7 +1312,10 @@ async function startServer() {
 
   async function handleN8nWebhookEvent(req: Request, res: Response) {
     const event = sanitizeString(req.body?.event, 40);
-    const agentCli: AgentCliKind = VALID_AGENTS.has(req.body?.agentCli) ? req.body.agentCli : 'agy';
+    const finished = event === 'complete' || event === 'failed';
+    const usage = finished ? parseRunUsage(req.body?.usage) : undefined;
+    // The worker may select a different account after n8n claims the task.
+    const agentCli: AgentCliKind = usage?.agentCli ?? (VALID_AGENTS.has(req.body?.agentCli) ? req.body.agentCli : 'agy');
     const agentMember = store.getMemberByAgentCli(agentCli);
     const agentDisplay = agentMember?.name ?? agentCli;
 
@@ -1294,8 +1338,6 @@ async function startServer() {
       sanitizeString(req.body?.workflowRunId, 60) ||
       existing.lastAgentRun?.workflowRunId ||
       `n8n-${crypto.randomUUID().slice(0, 6)}`;
-    const finished = event === 'complete' || event === 'failed';
-    const usage = finished ? parseRunUsage(req.body?.usage) : undefined;
 
     let status: TaskStatus = existing.status;
     let pipelineState: PipelineState = existing.pipelineState;
@@ -1345,6 +1387,8 @@ async function startServer() {
     );
 
     const velocity = updated ? await broadcastTask('task:updated', updated) : await store.getVelocity(existing.projectId);
+
+    if (updated) roleBots.changed(existing, updated);
 
     // Telemetry: every finished run becomes one agent_runs row, with or without reported usage.
     if (finished) {

@@ -1,0 +1,76 @@
+import type { Task } from '../src/shared/types.ts';
+import { epicProgress, isDelivered } from '../src/shared/workflow.ts';
+import type { WorkspaceStore } from './store.ts';
+
+type Role = 'po' | 'ba' | 'sm' | 'bug-police' | 'qc' | 'tech-lead';
+
+export function nextRole(before: Task | null, task: Task, auditPassed = false): Role | undefined {
+  if (task.type === 'epic') {
+    if (before?.epicState === task.epicState) return;
+    if (task.epicState === 'idea') return 'po';
+    if (task.epicState === 'active') return 'ba';
+    return;
+  }
+  if (auditPassed && task.status === 'in_review') return 'qc';
+  if (before?.status === task.status && !(task.status === 'ready' && task.sprintId && before.sprintId !== task.sprintId)) return;
+  switch (task.status) {
+    case 'backlog': return 'ba';
+    case 'ready': return 'sm';
+    case 'in_review': return 'bug-police';
+    case 'ready_to_merge': return 'tech-lead';
+  }
+}
+
+export function createRoleBots(store: Pick<WorkspaceStore, 'findProject' | 'listChildren' | 'listTasks'>) {
+  const base = process.env.N8N_ROLE_BOTS_URL?.trim().replace(/\/+$/, '');
+  const token = process.env.N8N_ROLE_BOTS_TOKEN?.trim();
+  const projects = new Set(process.env.N8N_ROLE_BOTS_PROJECTS?.toUpperCase().split(',').map(key => key.trim()));
+  const pending = new Set<string>();
+
+  // Each role scans its project. Batch bursts of changes, but allow another wake-up
+  // while the worker is running so a ticket arriving after its scan isn't lost.
+  function wake(projectId: string, role: Role, taskKey?: string) {
+    if (!base || !token) return;
+    const key = projectId + '/' + role;
+    if (pending.has(key)) return;
+    pending.add(key);
+    setTimeout(async () => {
+      pending.delete(key);
+      try {
+        const project = await store.findProject(projectId);
+        if (!project || !projects.has(project.key)) return;
+        const response = await fetch(`${base}/${project.key}/${role}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Cadence-Bot-Token': token },
+          body: JSON.stringify({ event: 'role.wake', projectKey: project.key, role, taskKey }),
+          signal: AbortSignal.timeout(10000),
+          redirect: 'error',
+        });
+        if (!response.ok) console.error('Role webhook failed', key, response.status);
+      } catch {
+        console.error('Role webhook unavailable', key);
+      }
+    }, 500);
+  }
+
+  function changed(before: Task | null, task: Task, auditPassed = false) {
+    if (!base || !token) return;
+    const role = nextRole(before, task, auditPassed);
+    if (role) wake(task.projectId, role, task.key);
+    if (task.type === 'epic' || before?.status === task.status) return;
+    const parent = task.parentId;
+    if (parent && isDelivered(task.status) && (!before || !isDelivered(before.status))) {
+      void store.listChildren(parent).then(children => {
+        if (epicProgress(parent, children).allDelivered) wake(task.projectId, 'po', task.key);
+      }).catch(() => console.error('Cannot check epic progress', parent));
+    }
+    // Freeing a WIP slot can unblock a ready ticket without changing its status.
+    if (before?.status === 'in_progress' && before.sprintId && role !== 'sm') {
+      void store.listTasks(task.projectId).then(tasks => {
+        if (tasks.some(t => t.sprintId === before.sprintId && t.status === 'ready')) wake(task.projectId, 'sm');
+      }).catch(() => console.error('Cannot check ready tasks', task.projectId));
+    }
+  }
+
+  return { changed, wake };
+}

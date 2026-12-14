@@ -22,7 +22,7 @@ fi
 env_file=/etc/cadence-agent.env
 : > "$env_file"
 for name in CADENCE_URL CADENCE_TOKEN CADENCE_WORKSPACE CODEX_ARGS CLAUDE_ARGS AGY_ARGS \
-            CADENCE_LOCK_WAIT CADENCE_MCP_NAME CADENCE_ISOLATION CADENCE_RUNS_DIR CADENCE_KEEP_RUNS \
+            CADENCE_BALANCE CADENCE_ORCHESTRATOR_MODEL CADENCE_LOCK_WAIT CADENCE_MCP_NAME CADENCE_ISOLATION CADENCE_RUNS_DIR CADENCE_KEEP_RUNS \
             CADENCE_REPOS_DIR CADENCE_CARGO_TARGET_ROOT \
             OPENAI_API_KEY ANTHROPIC_API_KEY GEMINI_API_KEY; do
   if [ -n "${!name:-}" ]; then printf 'export %s=%q\n' "$name" "${!name}" >> "$env_file"; fi
@@ -43,6 +43,16 @@ fi
 # Point every agent CLI at the Cadence MCP server. Never fatal: sshd starts either way.
 if [ "${CADENCE_MCP:-true}" != "false" ]; then
   runuser -u agent -- env HOME=/home/agent /usr/local/bin/cadence-mcp-setup || true
+fi
+
+# A virtual display for headed browser tests (playwright headless: false).
+if command -v Xvfb > /dev/null; then
+  runuser -u agent -- Xvfb :99 -screen 0 1920x1080x24 -nolisten tcp > /dev/null 2>&1 &
+  echo 'export DISPLAY=:99' >> "$env_file"
+fi
+
+if [ "${CADENCE_BALANCE:-true}" = true ]; then
+  runuser -u agent -- env HOME=/home/agent node /usr/local/bin/capacity.mjs &
 fi
 
 mkdir -p /run/sshd
