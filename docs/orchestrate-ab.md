@@ -18,6 +18,7 @@ Does delegating to subagents save usage? Measured on 2026-12-14. **Short answer:
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | Exporters | agy | single | 0 | 253k | 45k | 17.0k | 2.4 |
 | Exporters | agy | orchestrate | 2 | 396k (+57%) | 141k | 27.4k | 3.0 |
+| Exporters | agy | orchestrate, `flash` subagents | 2 | 351k (+39%) | 140k | 23.7k | 2.5 |
 | Validation | agy | single | 0 | 349k | 69k | 27.3k | 3.6 |
 | Validation | agy | orchestrate | 3 | 907k (+160%) | 269k | 55.4k | 6.9 |
 | Exporters | codex | single | 0 | 147k | 16k | 4.9k | 1.9 |
@@ -30,7 +31,7 @@ Does delegating to subagents save usage? Measured on 2026-12-14. **Short answer:
 - **Neither CLI delegates unless the prompt asks.** Turning on `multi_agent_v2` or picking agy's orchestrator model changed nothing. agy's orchestrator model plans with one model and works with another in a single conversation; it does not fan out.
 - **Neither CLI counts subagent tokens in the main agent's usage.** `cadence-run` now adds them up (codex: `parent_thread_id` in the rollouts; agy: `sender=` in the subagent's transcript) and logs the split.
 - **A concrete plan from the main agent cuts subagent tokens about in half**, compared with briefs that only listed files: codex subagents went from 251k to 112k (exporters) and from 562k to 288k (validation). The whole run still costs more: each subagent re-reads context, and the codex main agent alone (`gpt-6.3-astra`) used more input than `gpt-6.2-sol` doing the whole task.
-- **agy cannot pick a subagent model by name.** `invoke_subagent` takes `Model` as `inherit`, `flash_lite`, `flash` or `pro`, so `gemini-4-hydrogen-high` is rejected and the subagents fall back to the main model.
+- **agy picks a subagent model by tier, not by name.** `invoke_subagent` takes `Model` as `inherit`, `flash_lite`, `flash` or `pro`, and rejects `gemini-4-hydrogen-high`. The default is now `flash`, which runs `gemini-4-hydrogen-tiered-high`. With it, the agy exporters run cost +39%, the cheapest orchestrated run measured.
 - **These tasks are small** (2–4 minutes for a single agent). A task large enough that a subagent's share of the work outweighs re-reading the context may come out differently. It has not been measured.
 
 Use `orchestrate` for experiments, not to save quota.
