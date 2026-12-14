@@ -119,6 +119,14 @@ sed 's/{{PROJECT}}/AM/g' /workspace/docs/bots/prompts/_common.md /workspace/docs
 
 For another project, import the file again and use the other key. Each project gets its own workflow, which you can turn off on its own.
 
+To prepare steps 2–3 in PowerShell, use the SSH credential ID and name from the existing dispatcher. The ID is the n8n reference, never the private key.
+
+```powershell
+.\docs\bots\build-runner-bots.ps1 -Project AM,ABP -SshCredentialId '<id>' -SshCredentialName 'Cadence Agent Worker'
+```
+
+Import each generated file from `data/runner-bots/` once, then follow steps 4–5. The files are inactive and use the n8n instance time zone. Regenerating them overwrites the local copies only.
+
 **Run a bot once without n8n,** from the host. This is a real run: the SM really moves tickets.
 
 ```sh
