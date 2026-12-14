@@ -23,6 +23,9 @@ services:
       N8N_ROLE_BOTS_URL: ${N8N_ROLE_BOTS_URL:-}
       N8N_ROLE_BOTS_PROJECTS: ${N8N_ROLE_BOTS_PROJECTS:-}
       N8N_ROLE_BOTS_TOKEN: ${N8N_ROLE_BOTS_TOKEN:-}
+      # PO/BA lockers: OpenAI-compatible embeddings endpoint (1024 dimensions, bge-m3). Empty = full-text search only.
+      EMBEDDINGS_URL: ${EMBEDDINGS_URL-http://host.docker.internal:8101/v1/embeddings}
+      EMBEDDINGS_MODEL: ${EMBEDDINGS_MODEL:-bge-m3}
       N8N_DISPATCH_STATUSES: ${N8N_DISPATCH_STATUSES:-in_progress}
       # Optional: require passcode sign-in to access the web UI
       WORKSPACE_PASSCODE: ${WORKSPACE_PASSCODE:-}

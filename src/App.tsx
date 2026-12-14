@@ -143,6 +143,7 @@ export default function App() {
 
   const projectEpics = useMemo(() => projectData?.tasks.filter((t) => t.type === 'epic') ?? [], [projectData]);
   const ideaCount = useMemo(() => projectEpics.filter((t) => t.epicState === 'idea').length, [projectEpics]);
+  const proposedCount = useMemo(() => projectEpics.filter((t) => t.epicState === 'proposed').length, [projectEpics]);
 
   const queuedCount = useMemo(
     () => projectData?.tasks.filter((t) => t.pipelineState === 'queued' && !isDelivered(t.status)).length ?? 0,
@@ -288,7 +289,15 @@ export default function App() {
                     {queuedCount}
                   </span>
                 )}
-                {item.id === 'epics' && ideaCount > 0 && (
+                {item.id === 'epics' && proposedCount > 0 && (
+                  <span
+                    className="rounded bg-amber-100 px-1 font-mono text-xs font-semibold tabular-nums text-amber-700 dark:bg-amber-950/60 dark:text-amber-300"
+                    title={`${proposedCount} epic${proposedCount === 1 ? '' : 's'} waiting for your approval`}
+                  >
+                    {proposedCount}
+                  </span>
+                )}
+                {item.id === 'epics' && proposedCount === 0 && ideaCount > 0 && (
                   <span
                     className="font-mono text-xs tabular-nums text-amber-600 dark:text-amber-400"
                     title={`${ideaCount} idea${ideaCount === 1 ? '' : 's'} waiting for the PO`}

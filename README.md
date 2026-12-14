@@ -116,7 +116,7 @@ Labels are lowercase, at most 24 characters, at most 6 per task:
 - **Execution lane**, exactly one: `code-only` (auto-dispatch), `data-only`, `gpu-required`, `n8n-live`, `ops`, `device-test` (human lanes). `device-test` is work that needs a real device: a phone, a physical screen, on-device performance or a playtest.
 - **Origin**, one or two: `feature`, `quality`, `tech-debt`, `bug-police`, `qc-defect`, `docker-sec`, `security`.
 - **Gate / blocker / SLA**, added and removed as the task moves: `epic`, `needs-split`, `audit-passed`, `audit-blocked`, `merge-conflict`, `sla-breach`. `merge-conflict` is removed by the server when the task reaches Ready to Release.
-- **Run mode**, optional: `orchestrate` marks a large task. The worker then runs agy with its orchestrator model (`CADENCE_ORCHESTRATOR_MODEL`, default `gemini-pro-orchestrator`) or codex with `multi_agent_v2`, and records the run as `orchestrated` in Agent Usage.
+- **Run mode**, optional: `orchestrate` marks a large task. The worker runs the main agent on `CADENCE_ORCHESTRATE_<CLI>_MODEL` and the prompt tells it to delegate independent parts to subagents on `CADENCE_ORCHESTRATE_<CLI>_SUBAGENT_MODEL` (codex: gpt-6.3-astra, effort medium, with gpt-6-luna subagents; agy: gemini-4-neon-high with gemini-4-hydrogen-high subagents). Agent Usage marks the run `orchestrated`.
 
 The task editor groups these and warns about a missing or doubled lane; other labels are still allowed. `GET /api/v1/tasks?label=code-only&label=-epic` (and `cadence_list_tasks` with `label`) filters on them: a leading `-` excludes.
 

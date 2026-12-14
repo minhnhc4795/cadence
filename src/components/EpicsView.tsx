@@ -12,7 +12,7 @@ interface EpicsViewProps {
   onOpenCreateEpic: () => void;
 }
 
-const BOARD_STATES: EpicState[] = ['idea', 'active', 'done'];
+const BOARD_STATES: EpicState[] = ['idea', 'proposed', 'active', 'done'];
 
 const PRIORITY_DOT: Record<TaskPriority, string> = {
   urgent: 'bg-red-500',
@@ -22,8 +22,9 @@ const PRIORITY_DOT: Record<TaskPriority, string> = {
 };
 
 const EMPTY_TEXT: Record<EpicState, string> = {
-  idea: 'No ideas waiting. Write one above: the PO shapes it the next morning.',
-  active: 'No active epics. The PO moves an idea here once it has a vision and success criteria.',
+  idea: 'No ideas waiting. Write one above: the PO shapes it on its next run.',
+  proposed: 'Nothing to approve. The PO proposes epics from your ideas and from research into similar products.',
+  active: 'No active epics. Approve a proposed epic to hand it to the BA.',
   done: 'Nothing closed yet.',
   rejected: 'Nothing rejected.',
 };
@@ -167,7 +168,7 @@ export function EpicsView({ tasks, onSelectTask, onLogIdea, onOpenCreateEpic }: 
         {error && <p className="mt-2 text-xs text-red-600 dark:text-red-400">{error}</p>}
       </form>
 
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
+      <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-4">
         {BOARD_STATES.map((state) => {
           const def = EPIC_STATES.find((s) => s.id === state)!;
           const items = byState(state);
@@ -235,6 +236,7 @@ function EpicCard({ epic, progress, onOpen }: { epic: Task; progress: EpicProgre
 
   let hint: { text: string; tone: 'muted' | 'warn' | 'good' } | null = null;
   if (state === 'idea') hint = { text: `Waiting for the PO · logged ${ageOf(epic.createdAt)}`, tone: 'muted' };
+  else if (state === 'proposed') hint = { text: 'Waiting for your approval: open it to approve or reject', tone: 'warn' };
   else if (state === 'active' && progress.total === 0) hint = { text: 'Waiting for the BA to split it into stories', tone: 'warn' };
   else if (state === 'active' && progress.allDelivered) hint = { text: 'Every story delivered: ready to close', tone: 'good' };
   else if (state === 'active' && progress.inBacklog > 0)

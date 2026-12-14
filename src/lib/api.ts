@@ -61,6 +61,14 @@ export const workspaceApi = {
       method: 'PATCH',
       body: JSON.stringify(patch),
     }),
+  /** Starts the release: the worker packs the codebase with the PO/BA lockers, then archives the project. */
+  releaseProject: (projectId: string) =>
+    apiFetch<{ project: Project; dispatched: boolean; hint?: string }>(
+      `/api/workspace/projects/${encodeURIComponent(projectId)}/release`,
+      { method: 'POST' }
+    ),
+  reopenProject: (projectId: string) =>
+    apiFetch<{ project: Project }>(`/api/workspace/projects/${encodeURIComponent(projectId)}/reopen`, { method: 'POST' }),
   deleteProject: (projectId: string) =>
     apiFetch<{ ok: boolean }>(`/api/workspace/projects/${encodeURIComponent(projectId)}`, {
       method: 'DELETE',

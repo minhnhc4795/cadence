@@ -1,4 +1,5 @@
 import { createRoleBots } from './server/roleBots.ts';
+import { LOCKER_KINDS, LOCKER_ROLES, LockerError, LockerStore, MAX_LOCKER_BODY, lockerFiles } from './server/lockers.ts';
 import crypto from 'node:crypto';
 import http from 'node:http';
 import path from 'node:path';
@@ -50,6 +51,7 @@ import {
   epicProgress,
   isDelivered,
   isEpicState,
+  epicMoveBlocker,
   labelDef,
   labelsOnEntering,
 } from './src/shared/workflow.ts';
@@ -446,6 +448,10 @@ async function startServer() {
   app.get('/api/workspace/agent-capacity', requireWorkspaceAccess, (_req, res) => {
     res.set('Cache-Control', 'no-store').json(capacity);
   });
+  // The same snapshot for the SM bot, which plans dispatch around the worker's remaining quota.
+  app.get('/api/v1/agent-capacity', requireExternalAgentAuth, (_req, res) => {
+    res.set('Cache-Control', 'no-store').json({ capacity, now: Date.now() });
+  });
 
   // ---- Workspace Auth Status & Login (only enforced if WORKSPACE_PASSCODE env var is set) ----
   app.get('/api/auth/status', (_req, res) => {
@@ -493,9 +499,16 @@ async function startServer() {
         { method: 'POST', path: '/api/v1/projects', description: 'Create a project (key, name, description)' },
         { method: 'GET', path: '/api/v1/tasks', description: 'List tasks, epics excluded (query: project, sprintId, status, agentCli, pipelineState, label (prefix - to exclude), backlog=true, type, epic=<key> for its tickets)' },
         { method: 'GET', path: '/api/v1/tasks/:idOrKey', description: 'Read a task by ID or issue key (e.g. CAD-106), with its project (repoPath included) and its epic' },
-        { method: 'GET', path: '/api/v1/epics', description: 'List epics, oldest first, with progress and tickets (query: project, state=idea|active|done|rejected)' },
+        { method: 'GET', path: '/api/v1/epics', description: 'List epics, oldest first, with progress and tickets (query: project, state=idea|proposed|active|done|rejected)' },
         { method: 'GET', path: '/api/v1/epics/:idOrKey', description: 'Read an epic with its tickets and progress' },
-        { method: 'POST', path: '/api/v1/epics', description: 'Create an epic (title, description, priority, epicState default idea, labels)' },
+        { method: 'POST', path: '/api/v1/epics', description: 'Create an epic (title, description, priority, epicState idea or proposed, default idea, labels). Only a human makes an epic active.' },
+        { method: 'GET', path: '/api/v1/lockers', description: 'PO/BA lockers, newest first (query: project, role=po|ba, kind=journal|knowledge, limit, archived=true)' },
+        { method: 'GET', path: '/api/v1/lockers/search', description: 'Search the lockers by meaning (bge-m3), or full text when embeddings are down (query: project, q, role, kind, limit)' },
+        { method: 'POST', path: '/api/v1/lockers', description: 'Write to a locker: kind journal adds an entry, kind knowledge rewrites the note with that title (project, role, kind, title, body, tags, taskKey)' },
+        { method: 'DELETE', path: '/api/v1/lockers/:id', description: 'Delete a live locker entry (query: project)' },
+        { method: 'GET', path: '/api/v1/projects/:ref/release-pack', description: 'Worker: the lockers of a project whose release a human requested, as Markdown files for the bundle' },
+        { method: 'POST', path: '/api/v1/projects/:ref/release-complete', description: 'Worker: the bundle is written (bundle, sha256, commit); archives the lockers and the project' },
+        { method: 'GET', path: '/api/v1/agent-capacity', description: 'Remaining quota of the worker CLIs (codex, agy): 5-hour and weekly windows, active runs, paused until' },
         { method: 'POST', path: '/api/v1/tasks', description: 'Create a backlog or sprint task in a project (epic: key of its epic)' },
         { method: 'PATCH', path: '/api/v1/tasks/:idOrKey', description: 'Update any task fields' },
         { method: 'PATCH', path: '/api/v1/tasks/:idOrKey/status', description: 'Fast status update for CLI agents' },
@@ -517,6 +530,11 @@ async function startServer() {
 
   // ---- Shared Handlers for Mutations (used by both Workspace UI & External Agent API) ----
   const roleBots = createRoleBots(store);
+  const lockers = new LockerStore(store.client);
+  // Entries written while the embeddings service was down get their vectors once it is back.
+  if (lockers.semantic) {
+    setInterval(() => void lockers.backfill().catch((err) => console.error('Locker backfill failed:', err.message)), 10 * 60_000).unref();
+  }
 
   async function broadcastTask(type: 'task:created' | 'task:updated', task: Task) {
     const velocity = await store.getVelocity(task.projectId);
@@ -946,6 +964,8 @@ async function startServer() {
         throw new HttpError(400, `Invalid epicState. Use one of: ${EPIC_STATE_IDS.join(', ')}.`);
       }
       epicState = req.body?.epicState ?? 'idea';
+      const blocked = actor.kind === 'human' ? null : epicMoveBlocker(null, epicState!);
+      if (blocked) throw new HttpError(403, blocked);
     }
     const sprint = sprintRef ? await store.getSprint(sprintRef) : null;
     if (sprintRef && !sprint) throw new HttpError(400, 'Target sprint does not exist.');
@@ -1048,6 +1068,8 @@ async function startServer() {
         throw new HttpError(400, `Invalid epicState. Use one of: ${EPIC_STATE_IDS.join(', ')}.`);
       }
       patch.epicState = req.body.epicState;
+      const blocked = actor.kind === 'human' ? null : epicMoveBlocker(existing.epicState ?? 'idea', patch.epicState!);
+      if (blocked) throw new HttpError(403, blocked);
     }
     if (!wasEpic && epicRefOf(req.body) !== undefined) {
       const ref = epicRefOf(req.body);
@@ -1820,13 +1842,187 @@ async function startServer() {
     });
   });
 
+  // =========================================================================
+  // LOCKERS (PO and BA journal and knowledge base) and PROJECT RELEASE
+  // =========================================================================
+  const lockerRoleOf = (v: unknown, required: boolean) => {
+    if (v === undefined || v === null || v === '') {
+      if (required) throw new HttpError(400, `role is required: ${LOCKER_ROLES.join(' or ')}.`);
+      return undefined;
+    }
+    if (!LOCKER_ROLES.includes(v as never)) throw new HttpError(400, `Invalid role. Use ${LOCKER_ROLES.join(' or ')}.`);
+    return v as (typeof LOCKER_ROLES)[number];
+  };
+  const lockerKindOf = (v: unknown, required: boolean) => {
+    if (v === undefined || v === null || v === '') {
+      if (required) throw new HttpError(400, `kind is required: ${LOCKER_KINDS.join(' or ')}.`);
+      return undefined;
+    }
+    if (!LOCKER_KINDS.includes(v as never)) throw new HttpError(400, `Invalid kind. Use ${LOCKER_KINDS.join(' or ')}.`);
+    return v as (typeof LOCKER_KINDS)[number];
+  };
+  const limitOf = (v: unknown, fallback: number, max: number) => {
+    const n = Number(v);
+    return Number.isInteger(n) && n > 0 ? Math.min(n, max) : fallback;
+  };
+  const BUNDLE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,150}\.tar\.gz$/;
+
+  async function lockerProject(req: Request, { writable = false } = {}): Promise<Project> {
+    const project = (await resolveProject(req))!;
+    if (writable && project.archivedAt) {
+      throw new HttpError(409, `Project ${project.key} is released and archived; its lockers are read-only.`);
+    }
+    return project;
+  }
+
+  app.get('/api/v1/lockers', requireExternalAgentAuth, route(async (req, res) => {
+    const project = await lockerProject(req);
+    const entries = await lockers.list({
+      projectId: project.id,
+      role: lockerRoleOf(req.query.role, false),
+      kind: lockerKindOf(req.query.kind, false),
+      limit: limitOf(req.query.limit, 20, 200),
+      archived: req.query.archived === 'true',
+    });
+    res.json({ project: project.key, entries });
+  }));
+
+  app.get('/api/v1/lockers/search', requireExternalAgentAuth, route(async (req, res) => {
+    const project = await lockerProject(req);
+    const query = sanitizeString(req.query.q ?? req.query.query, 1000);
+    if (!query) throw new HttpError(400, 'q (what to look for) is required.');
+    const result = await lockers.search({
+      projectId: project.id,
+      query,
+      role: lockerRoleOf(req.query.role, false),
+      kind: lockerKindOf(req.query.kind, false),
+      limit: limitOf(req.query.limit, 8, 50),
+    });
+    res.json({ project: project.key, ...result });
+  }));
+
+  app.post('/api/v1/lockers', requireExternalAgentAuth, route(async (req, res) => {
+    const project = await lockerProject(req, { writable: true });
+    const title = sanitizeString(req.body?.title, 180);
+    if (!title) throw new HttpError(400, 'title is required (max 180 chars).');
+    const body = typeof req.body?.body === 'string' ? req.body.body.trim().slice(0, MAX_LOCKER_BODY) : '';
+    if (!body) throw new HttpError(400, `body is required (Markdown, max ${MAX_LOCKER_BODY} chars).`);
+    const taskKey = sanitizeString(req.body?.taskKey, 64);
+    const { entry, updated } = await lockers.write({
+      projectId: project.id,
+      role: lockerRoleOf(req.body?.role, true)!,
+      kind: lockerKindOf(req.body?.kind, true)!,
+      title,
+      body,
+      tags: sanitizeLabels(req.body?.tags),
+      ...(taskKey ? { taskKey } : {}),
+    });
+    res.status(updated ? 200 : 201).json({ entry, updated, embedded: lockers.semantic });
+  }));
+
+  app.delete('/api/v1/lockers/:id', requireExternalAgentAuth, route(async (req, res) => {
+    const project = await lockerProject(req, { writable: true });
+    const entry = await lockers.remove(project.id, sanitizeString(req.params.id, 64));
+    if (!entry) throw new HttpError(404, 'Locker entry not found (or archived).');
+    res.json({ ok: true, deletedId: entry.id });
+  }));
+
+  async function releasingProject(ref: string): Promise<Project> {
+    const project = await store.findProject(sanitizeString(ref, 64));
+    if (!project) throw new HttpError(404, `Project '${ref}' not found.`);
+    if (project.archivedAt) throw new HttpError(409, `Project ${project.key} is already archived (${project.releaseBundle ?? 'no bundle'}).`);
+    if (!project.releaseRequestedAt) {
+      throw new HttpError(409, `No release was requested for ${project.key}. A human starts it in the dashboard (project settings).`);
+    }
+    return project;
+  }
+
+  app.get('/api/v1/projects/:ref/release-pack', requireExternalAgentAuth, route(async (req, res) => {
+    const project = await releasingProject(req.params.ref);
+    const entries = await lockers.exportLive(project.id);
+    res.json({ project, entries: entries.length, files: lockerFiles(project.key, entries) });
+  }));
+
+  app.post('/api/v1/projects/:ref/release-complete', requireExternalAgentAuth, route(async (req, res) => {
+    const project = await releasingProject(req.params.ref);
+    const bundle = sanitizeString(req.body?.bundle, 160);
+    if (!BUNDLE_NAME.test(bundle)) throw new HttpError(400, 'bundle must be the bundle file name (<name>.tar.gz).');
+    const sha256 = sanitizeString(req.body?.sha256, 64);
+    if (!/^[0-9a-f]{64}$/.test(sha256)) throw new HttpError(400, 'sha256 of the bundle is required.');
+    const commit = sanitizeString(req.body?.commit, 64);
+    const archived = await lockers.archive(project.id, bundle);
+    const updated = await store.setProjectRelease(project.id, { kind: 'archived', bundle });
+    if (!updated) throw new HttpError(404, 'Project not found.');
+    broadcast({ type: 'project:updated', payload: { project: updated } });
+    await recordActivity({
+      projectId: project.id,
+      actorName: 'Agent worker',
+      actorKind: 'agent',
+      action: `Released and archived ${project.key}`,
+      details: `${bundle} (sha256 ${sha256.slice(0, 12)}…${commit ? `, commit ${commit.slice(0, 12)}` : ''}): codebase and ${archived} locker entr${archived === 1 ? 'y' : 'ies'}`,
+    });
+    res.json({ project: updated, archivedEntries: archived });
+  }));
+
+  // A human starts the release: the worker packs the codebase and the lockers, then archives them.
+  app.post('/api/workspace/projects/:id/release', requireWorkspaceAccess, route(async (req, res) => {
+    const project = await store.findProject(req.params.id);
+    if (!project) throw new HttpError(404, 'Project not found.');
+    if (project.archivedAt) throw new HttpError(409, `Project ${project.key} is already archived.`);
+    const updated = (await store.setProjectRelease(project.id, { kind: 'requested' }))!;
+    broadcast({ type: 'project:updated', payload: { project: updated } });
+    const dispatched = roleBots.canWake(project.key);
+    if (dispatched) roleBots.wake(project.id, 'release');
+    await recordActivity({
+      projectId: project.id,
+      actorName: WORKSPACE_USER.name,
+      actorKind: WORKSPACE_USER.kind,
+      action: `Requested release of ${project.key}`,
+      details: dispatched ? 'The agent worker packs the codebase and the bot lockers' : 'Run cadence-pack on the agent worker',
+    });
+    res.status(202).json({
+      project: updated,
+      dispatched,
+      ...(dispatched ? {} : { hint: `Role bots are not set up for ${project.key}. On the worker run: CADENCE_PROJECT=${project.key} cadence-pack` }),
+    });
+  }));
+
+  // Back to work after a release (or a cancelled one). Archived locker entries stay in their bundle.
+  app.post('/api/workspace/projects/:id/reopen', requireWorkspaceAccess, route(async (req, res) => {
+    const project = await store.findProject(req.params.id);
+    if (!project) throw new HttpError(404, 'Project not found.');
+    const updated = (await store.setProjectRelease(project.id, { kind: 'reopened' }))!;
+    broadcast({ type: 'project:updated', payload: { project: updated } });
+    await recordActivity({
+      projectId: project.id,
+      actorName: WORKSPACE_USER.name,
+      actorKind: WORKSPACE_USER.kind,
+      action: `Reopened ${project.key}`,
+      details: project.archivedAt ? `Was archived in ${project.releaseBundle ?? 'a bundle'}` : 'Release request cancelled',
+    });
+    res.json({ project: updated });
+  }));
+
+  app.get('/api/workspace/projects/:id/lockers', requireWorkspaceAccess, route(async (req, res) => {
+    const project = await store.findProject(req.params.id);
+    if (!project) throw new HttpError(404, 'Project not found.');
+    const query = sanitizeString(req.query.q, 1000);
+    const role = lockerRoleOf(req.query.role, false);
+    const kind = lockerKindOf(req.query.kind, false);
+    if (query) {
+      res.json(await lockers.search({ projectId: project.id, query, role, kind, limit: 30 }));
+      return;
+    }
+    res.json({ entries: await lockers.list({ projectId: project.id, role, kind, limit: 100, archived: req.query.archived === 'true' }) });
+  }));
+
   // ---- API error handler: HttpError/StoreError keep their status; anything else is a 500 ----
   app.use('/api', (err: unknown, _req: Request, res: Response, next: NextFunction) => {
     if (res.headersSent) {
       next(err);
       return;
     }
-    if (err instanceof HttpError || err instanceof StoreError) {
+    if (err instanceof HttpError || err instanceof StoreError || err instanceof LockerError) {
       if (err.status >= 500) console.error(err);
       res.status(err.status).json({ error: err.message });
       return;

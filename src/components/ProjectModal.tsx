@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { X } from 'lucide-react';
 import type { Project } from '../shared/types.ts';
+import { workspaceApi } from '../lib/api.ts';
 
 interface ProjectModalProps {
   /** The project to edit; omit to create one. */
@@ -34,6 +35,36 @@ export function ProjectModal({ project, existingKeys, onClose, onSubmit }: Proje
   const [repoPath, setRepoPath] = useState(project?.repoPath ?? '');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [release, setRelease] = useState<{ project: Project; note?: string } | null>(null);
+  const [releasing, setReleasing] = useState(false);
+  const current = release?.project ?? project;
+
+  async function runRelease(action: 'release' | 'reopen') {
+    if (!project) return;
+    if (
+      action === 'release' &&
+      !window.confirm(
+        `Release and archive ${project.key}?\n\nThe agent worker packs the codebase with the PO and BA lockers into a bundle, ` +
+          'then archives the lockers and stops the bots for this project.'
+      )
+    ) {
+      return;
+    }
+    setReleasing(true);
+    setError(null);
+    try {
+      if (action === 'release') {
+        const result = await workspaceApi.releaseProject(project.id);
+        setRelease({ project: result.project, note: result.hint ?? 'The worker is packing the bundle.' });
+      } else {
+        setRelease({ project: (await workspaceApi.reopenProject(project.id)).project });
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not change the release.');
+    } finally {
+      setReleasing(false);
+    }
+  }
 
   const effectiveKey = keyTouched ? key : suggestKey(name);
   const keyTaken = !editing && existingKeys.includes(effectiveKey);
@@ -177,6 +208,42 @@ export function ProjectModal({ project, existingKeys, onClose, onSubmit }: Proje
                 : 'Use a folder under the repos root: letters, digits, . _ - and /, no .. or drive letters.'}
             </p>
           </div>
+
+          {editing && current && (
+            <div className="rounded-md border border-slate-200 p-3 dark:border-slate-800">
+              <span className="block text-xs font-medium text-slate-600 dark:text-slate-400">Release &amp; archive</span>
+              <p className="mt-1 text-[11px] leading-snug text-slate-500 dark:text-slate-400">
+                {current.archivedAt
+                  ? `Archived ${current.archivedAt.slice(0, 10)} in ${current.releaseBundle ?? 'a bundle'} (worker bundles folder). The bots leave it alone.`
+                  : current.releaseRequestedAt
+                    ? 'Release requested: the worker is packing the codebase with the PO and BA lockers.'
+                    : 'When the project is done: pack the codebase with the PO and BA lockers into a bundle, then archive the lockers to free resources.'}
+              </p>
+              {release?.note && <p className="mt-1 text-[11px] text-slate-600 dark:text-slate-300">{release.note}</p>}
+              <div className="mt-2 flex gap-2">
+                {!current.archivedAt && !current.releaseRequestedAt && (
+                  <button
+                    type="button"
+                    disabled={releasing}
+                    onClick={() => void runRelease('release')}
+                    className="rounded-md border border-slate-300 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+                  >
+                    Release &amp; archive
+                  </button>
+                )}
+                {(current.archivedAt || current.releaseRequestedAt) && (
+                  <button
+                    type="button"
+                    disabled={releasing}
+                    onClick={() => void runRelease('reopen')}
+                    className="rounded-md px-3 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-100 disabled:opacity-50 dark:text-slate-300 dark:hover:bg-slate-800"
+                  >
+                    {current.archivedAt ? 'Reopen project' : 'Cancel release'}
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
 
           {error && <p className="text-xs text-red-600 dark:text-red-400">{error}</p>}
 

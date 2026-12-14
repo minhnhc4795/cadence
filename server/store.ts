@@ -128,6 +128,9 @@ const toProject = (r: Row): Project => ({
   description: r.description ?? '',
   repoPath: r.repo_path ?? '',
   createdAt: r.created_at,
+  ...(r.release_requested_at ? { releaseRequestedAt: r.release_requested_at } : {}),
+  ...(r.archived_at ? { archivedAt: r.archived_at } : {}),
+  ...(r.release_bundle ? { releaseBundle: r.release_bundle } : {}),
 });
 
 const toMember = (r: Row): TeamMember => ({
@@ -524,6 +527,30 @@ export class WorkspaceStore {
     if (Object.keys(row).length === 0) return this.findProject(id);
     const rows = must(await this.db.from('projects').update(row).eq('id', id).select('*'), 'Update project');
     return rows[0] ? toProject(rows[0]) : null;
+  }
+
+  /**
+   * Release lifecycle of a project: 'requested' (a human asked for it), 'archived' (the worker packed the
+   * bundle), or 'reopened' (back to work; the bundle name is kept for reference).
+   */
+  public async setProjectRelease(
+    id: string,
+    step: { kind: 'requested' } | { kind: 'archived'; bundle: string } | { kind: 'reopened' }
+  ): Promise<Project | null> {
+    const now = new Date().toISOString();
+    const row =
+      step.kind === 'requested'
+        ? { release_requested_at: now }
+        : step.kind === 'archived'
+          ? { archived_at: now, release_bundle: step.bundle }
+          : { archived_at: null, release_requested_at: null };
+    const rows = must(await this.db.from('projects').update(row).eq('id', id).select('*'), 'Archive project');
+    return rows[0] ? toProject(rows[0]) : null;
+  }
+
+  /** The Supabase client, for modules with tables of their own (server/lockers.ts). */
+  public get client(): SupabaseClient {
+    return this.db;
   }
 
   /** Deletes the project with its sprints, tasks and activity (ON DELETE CASCADE). */
