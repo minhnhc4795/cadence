@@ -119,8 +119,9 @@ export function isSprintReadyToClose(sprintTasks: Pick<Task, 'status'>[]): boole
 // ---- Epics ----
 
 /**
- * An epic is the vision above the stories: a human (or anyone) logs a rough idea, the PO turns it
- * into an epic with scope and success criteria, and the BA splits it into 1–3 AU stories that point
+ * An epic is the vision above the stories: a human logs a rough idea, or the PO brainstorms one from
+ * research into products of the same domain; the PO writes scope and success criteria and proposes it;
+ * a human approves (active) or rejects it; the BA splits an active epic into 1–3 AU stories that point
  * back at it with parentId. Epics have this lifecycle instead of the seven delivery statuses; they are
  * never in a sprint, never dispatched, and never count towards velocity.
  */
@@ -137,16 +138,24 @@ export const EPIC_STATES: readonly EpicStateDef[] = [
     id: 'idea',
     label: 'Idea',
     enteredBy: 'Human / anyone (quick add)',
-    handledBy: 'PO (next morning)',
+    handledBy: 'PO',
     description:
-      'Raw note: a direction, not a spec. The PO writes the vision, scope, out-of-scope and success criteria, then makes it active or rejects it.',
+      'Raw note: a direction, not a spec. The PO writes the vision, scope, out-of-scope and success criteria, then proposes it (or rejects a duplicate).',
+  },
+  {
+    id: 'proposed',
+    label: 'Proposed',
+    enteredBy: 'PO',
+    handledBy: 'Human (approve or reject)',
+    description:
+      'Shaped by the PO, from a human idea or its own research into products of the same domain. A human approves it (Active) or rejects it.',
   },
   {
     id: 'active',
     label: 'Active',
-    enteredBy: 'PO',
+    enteredBy: 'Human (approval)',
     handledBy: 'BA',
-    description: 'Accepted by the PO. The BA splits it into 1–3 AU backlog stories with parentId set to this epic.',
+    description: 'Approved by a human. The BA splits it into 1–3 AU backlog stories with parentId set to this epic.',
   },
   {
     id: 'done',
@@ -158,11 +167,25 @@ export const EPIC_STATES: readonly EpicStateDef[] = [
   {
     id: 'rejected',
     label: 'Rejected',
-    enteredBy: 'PO / Human',
+    enteredBy: 'Human / PO (duplicate idea)',
     handledBy: '(archive)',
-    description: 'Declined; the PO records why in the description.',
+    description: 'Declined; the reason is recorded in the description.',
   },
 ];
+
+/**
+ * Why a bot (any API or MCP caller, never the dashboard) may not create an epic in, or move one to,
+ * this state; null if it may. Approval is a human decision: a bot never makes an epic active, never
+ * rejects a proposal, and closes only an active epic.
+ */
+export function epicMoveBlocker(from: EpicState | null, to: EpicState): string | null {
+  if (from === to) return null;
+  if (to === 'active') return 'Only a human approves an epic. Propose it (epicState proposed) instead.';
+  if (from === null) return to === 'idea' || to === 'proposed' ? null : 'A bot creates an epic as idea or proposed.';
+  if (to === 'rejected' && from !== 'idea') return 'Only a human rejects a proposed or active epic.';
+  if (to === 'done' && from !== 'active') return 'Only an active epic can be closed.';
+  return null;
+}
 
 export const EPIC_STATE_IDS = EPIC_STATES.map((s) => s.id) as [EpicState, ...EpicState[]];
 
@@ -270,7 +293,7 @@ export const LABELS: readonly LabelDef[] = [
   { id: 'sla-breach', group: 'gate', description: 'Docker Security finding past its 14-day SLA' },
 
   // cadence-run reads this id from the task's labels.
-  { id: 'orchestrate', group: 'mode', description: 'Large task: the agent splits it across subagents (agy orchestrator model, codex multi_agent_v2)' },
+  { id: 'orchestrate', group: 'mode', description: 'Large task: the main agent delegates independent parts to subagents on a cheaper model' },
 ];
 
 export const MAX_LABELS = 6;

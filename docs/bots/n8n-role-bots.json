@@ -27,7 +27,7 @@
     {
       "parameters": {
         "authentication": "privateKey",
-        "command": "sed 's/{{PROJECT}}/PROJECT_KEY/g' /workspace/docs/bots/prompts/_common.md /workspace/docs/bots/prompts/po.md | base64 -w0 | CADENCE_PROJECT=PROJECT_KEY cadence-run codex",
+        "command": "sed 's/{{PROJECT}}/PROJECT_KEY/g' /workspace/docs/bots/prompts/_common.md /workspace/docs/bots/prompts/po.md | base64 -w0 | CADENCE_PROJECT=PROJECT_KEY CADENCE_WEB=true cadence-run codex",
         "cwd": "/workspace"
       },
       "id": "ssh-po",
@@ -36,7 +36,7 @@
       "typeVersion": 1,
       "position": [
         480,
-        120
+        175
       ],
       "onError": "continueRegularOutput",
       "credentials": {
@@ -59,7 +59,7 @@
       "typeVersion": 2,
       "position": [
         200,
-        300
+        340
       ],
       "webhookId": "cadence-PROJECT_KEY-ba",
       "credentials": {
@@ -71,7 +71,7 @@
     {
       "parameters": {
         "authentication": "privateKey",
-        "command": "sed 's/{{PROJECT}}/PROJECT_KEY/g' /workspace/docs/bots/prompts/_common.md /workspace/docs/bots/prompts/ba.md | base64 -w0 | CADENCE_PROJECT=PROJECT_KEY cadence-run codex",
+        "command": "sed 's/{{PROJECT}}/PROJECT_KEY/g' /workspace/docs/bots/prompts/_common.md /workspace/docs/bots/prompts/ba.md | base64 -w0 | CADENCE_PROJECT=PROJECT_KEY CADENCE_WEB=true cadence-run codex",
         "cwd": "/workspace"
       },
       "id": "ssh-ba",
@@ -80,7 +80,7 @@
       "typeVersion": 1,
       "position": [
         480,
-        300
+        395
       ],
       "onError": "continueRegularOutput",
       "credentials": {
@@ -103,7 +103,7 @@
       "typeVersion": 2,
       "position": [
         200,
-        480
+        560
       ],
       "webhookId": "cadence-PROJECT_KEY-sm",
       "credentials": {
@@ -124,7 +124,7 @@
       "typeVersion": 1,
       "position": [
         480,
-        480
+        615
       ],
       "onError": "continueRegularOutput",
       "credentials": {
@@ -147,7 +147,7 @@
       "typeVersion": 2,
       "position": [
         200,
-        660
+        780
       ],
       "webhookId": "cadence-PROJECT_KEY-bug-police",
       "credentials": {
@@ -168,7 +168,7 @@
       "typeVersion": 1,
       "position": [
         480,
-        660
+        780
       ],
       "onError": "continueRegularOutput",
       "credentials": {
@@ -191,7 +191,7 @@
       "typeVersion": 2,
       "position": [
         200,
-        840
+        1000
       ],
       "webhookId": "cadence-PROJECT_KEY-qc",
       "credentials": {
@@ -212,7 +212,7 @@
       "typeVersion": 1,
       "position": [
         480,
-        840
+        1000
       ],
       "onError": "continueRegularOutput",
       "credentials": {
@@ -235,7 +235,7 @@
       "typeVersion": 2,
       "position": [
         200,
-        1020
+        1220
       ],
       "webhookId": "cadence-PROJECT_KEY-tech-lead",
       "credentials": {
@@ -256,7 +256,111 @@
       "typeVersion": 1,
       "position": [
         480,
-        1020
+        1220
+      ],
+      "onError": "continueRegularOutput",
+      "credentials": {
+        "sshPrivateKey": {
+          "name": "Cadence Agent Worker"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "30 7 * * 1-5"
+            }
+          ]
+        }
+      },
+      "id": "schedule-po",
+      "name": "PO schedule",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        200,
+        230
+      ]
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 9 * * 1-5"
+            }
+          ]
+        }
+      },
+      "id": "schedule-ba",
+      "name": "BA schedule",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        200,
+        450
+      ]
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "15 8-18 * * 1-5"
+            }
+          ]
+        }
+      },
+      "id": "schedule-sm",
+      "name": "SM schedule",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        200,
+        670
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "cadence-bots/PROJECT_KEY/release",
+        "authentication": "headerAuth",
+        "responseMode": "onReceived",
+        "options": {}
+      },
+      "id": "webhook-release",
+      "name": "Release webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        200,
+        1440
+      ],
+      "webhookId": "cadence-PROJECT_KEY-release",
+      "credentials": {
+        "httpHeaderAuth": {
+          "name": "Cadence Role Bots"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "authentication": "privateKey",
+        "command": "CADENCE_PROJECT=PROJECT_KEY cadence-pack",
+        "cwd": "/workspace"
+      },
+      "id": "ssh-release",
+      "name": "Release pack (SSH)",
+      "type": "n8n-nodes-base.ssh",
+      "typeVersion": 1,
+      "position": [
+        480,
+        1440
       ],
       "onError": "continueRegularOutput",
       "credentials": {
@@ -327,6 +431,50 @@
         [
           {
             "node": "Tech Lead bot (SSH)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "PO schedule": {
+      "main": [
+        [
+          {
+            "node": "PO bot (SSH)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "BA schedule": {
+      "main": [
+        [
+          {
+            "node": "BA bot (SSH)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "SM schedule": {
+      "main": [
+        [
+          {
+            "node": "SM bot (SSH)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Release webhook": {
+      "main": [
+        [
+          {
+            "node": "Release pack (SSH)",
             "type": "main",
             "index": 0
           }

@@ -28,7 +28,12 @@ services:
       CLAUDE_ARGS: ${CLAUDE_ARGS:-}
       AGY_ARGS: ${AGY_ARGS:-}
       CADENCE_BALANCE: ${CADENCE_BALANCE:-true}
-      CADENCE_ORCHESTRATOR_MODEL: ${CADENCE_ORCHESTRATOR_MODEL:-gemini-pro-orchestrator}
+      # Tasks labelled orchestrate: main agent model, and the model its subagents run on.
+      CADENCE_ORCHESTRATE_CODEX_MODEL: ${CADENCE_ORCHESTRATE_CODEX_MODEL:-gpt-6.3-astra}
+      CADENCE_ORCHESTRATE_CODEX_EFFORT: ${CADENCE_ORCHESTRATE_CODEX_EFFORT:-medium}
+      CADENCE_ORCHESTRATE_CODEX_SUBAGENT_MODEL: ${CADENCE_ORCHESTRATE_CODEX_SUBAGENT_MODEL:-gpt-6-luna}
+      CADENCE_ORCHESTRATE_AGY_MODEL: ${CADENCE_ORCHESTRATE_AGY_MODEL:-gemini-4-neon-high}
+      CADENCE_ORCHESTRATE_AGY_SUBAGENT_MODEL: ${CADENCE_ORCHESTRATE_AGY_SUBAGENT_MODEL:-gemini-4-hydrogen-high}
       CADENCE_LOCK_WAIT: ${CADENCE_LOCK_WAIT:-3600}
       # clone: each task in its own clone on branch agent/<KEY>, runs in parallel. shared: one at a time in /workspace.
       CADENCE_ISOLATION: ${CADENCE_ISOLATION:-clone}
@@ -38,6 +43,8 @@ services:
       CADENCE_REPOS_DIR: /repos
       # Cargo build output per repo, on a volume, so a new clone does not rebuild from scratch.
       CADENCE_CARGO_TARGET_ROOT: /cache/cargo-target
+      # Release bundles (cadence-pack): codebase and PO/BA lockers of an archived project.
+      CADENCE_BUNDLES_DIR: /bundles
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
@@ -56,6 +63,8 @@ services:
       - agent_hostkeys:/etc/ssh/hostkeys
       # Per-task clones (CADENCE_ISOLATION=clone), on a Linux volume for fast file access.
       - agent_runs:/runs
+      # Release bundles, on the host so they outlive the worker. Defaults to the dashboard's ignored data/ folder.
+      - ${CADENCE_BUNDLES:-../data/releases}:/bundles
     ports:
       # Only for `ssh agent@localhost -p 2222` from this machine; n8n uses the Docker network.
       - "127.0.0.1:${AGENT_SSH_PORT:-2222}:2222"

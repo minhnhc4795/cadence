@@ -2,12 +2,14 @@ import type { Task } from '../src/shared/types.ts';
 import { epicProgress, isDelivered } from '../src/shared/workflow.ts';
 import type { WorkspaceStore } from './store.ts';
 
-type Role = 'po' | 'ba' | 'sm' | 'bug-police' | 'qc' | 'tech-lead';
+// 'release' is not a bot: the worker packs the codebase and the PO/BA lockers (cadence-pack).
+type Role = 'po' | 'ba' | 'sm' | 'bug-police' | 'qc' | 'tech-lead' | 'release';
 
 export function nextRole(before: Task | null, task: Task, auditPassed = false): Role | undefined {
   if (task.type === 'epic') {
     if (before?.epicState === task.epicState) return;
     if (task.epicState === 'idea') return 'po';
+    // 'proposed' waits for a human; approving it (active) hands it to the BA.
     if (task.epicState === 'active') return 'ba';
     return;
   }
@@ -38,7 +40,7 @@ export function createRoleBots(store: Pick<WorkspaceStore, 'findProject' | 'list
       pending.delete(key);
       try {
         const project = await store.findProject(projectId);
-        if (!project || !projects.has(project.key)) return;
+        if (!project || !projects.has(project.key) || project.archivedAt) return;
         const response = await fetch(`${base}/${project.key}/${role}`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'X-Cadence-Bot-Token': token },
@@ -57,6 +59,10 @@ export function createRoleBots(store: Pick<WorkspaceStore, 'findProject' | 'list
     if (!base || !token) return;
     const role = nextRole(before, task, auditPassed);
     if (role) wake(task.projectId, role, task.key);
+    // A Dev run that failed keeps its status but frees a WIP slot: the SM retries or dispatches the next one.
+    if (task.pipelineState === 'failed' && before?.pipelineState !== 'failed' && task.status === 'in_progress') {
+      wake(task.projectId, 'sm', task.key);
+    }
     if (task.type === 'epic' || before?.status === task.status) return;
     const parent = task.parentId;
     if (parent && isDelivered(task.status) && (!before || !isDelivered(before.status))) {
@@ -72,5 +78,8 @@ export function createRoleBots(store: Pick<WorkspaceStore, 'findProject' | 'list
     }
   }
 
-  return { changed, wake };
+  /** Whether role webhooks are configured for this project key. */
+  const canWake = (projectKey: string) => Boolean(base && token && projects.has(projectKey.toUpperCase()));
+
+  return { changed, wake, canWake };
 }

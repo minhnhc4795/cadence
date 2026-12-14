@@ -1,0 +1,107 @@
+#!/usr/bin/env bash
+# Packs a released project: its codebase and the PO/BA lockers, into one bundle, then archives them.
+#
+#   CADENCE_PROJECT=<KEY> cadence-pack
+#
+# A human starts the release in the dashboard (project settings -> Release & archive); n8n then runs
+# this over SSH, or run it yourself on the worker. Steps:
+#   1. GET  /api/v1/projects/<KEY>/release-pack     the lockers as Markdown files (refused unless requested)
+#   2. git archive of the released ref (CADENCE_RELEASE_REF, default master, then main, then HEAD)
+#      of the project's repo, with the lockers added under <KEY>/journal/ and a RELEASE.json
+#   3. CADENCE_BUNDLES_DIR/<KEY>-<date>-<sha>.tar.gz and its .sha256
+#   4. POST /api/v1/projects/<KEY>/release-complete  archives the lockers (vectors dropped) and the project
+# Nothing is archived unless the bundle was written and verified.
+set -euo pipefail
+
+if [ -r /etc/cadence-agent.env ]; then . /etc/cadence-agent.env; fi
+
+log() { echo "cadence-pack: $*" >&2; }
+
+project_key="${CADENCE_PROJECT:-${1:-}}"
+cadence_url="${CADENCE_URL:-http://cadence-dashboard:3000}"
+repos_dir="${CADENCE_REPOS_DIR:-/repos}"
+workspace="${CADENCE_WORKSPACE:-/workspace}"
+bundles_dir="${CADENCE_BUNDLES_DIR:-/bundles}"
+
+if [[ ! "$project_key" =~ ^[A-Za-z][A-Za-z0-9]{1,9}$ ]]; then
+  log "set CADENCE_PROJECT to the project key"
+  exit 64
+fi
+project_key="${project_key^^}"
+if [ -z "${CADENCE_TOKEN:-}" ]; then
+  log "CADENCE_TOKEN is not set"
+  exit 69
+fi
+auth=(-H "Authorization: Bearer $CADENCE_TOKEN")
+
+if ! pack_json="$(curl -fsS --max-time 60 "${auth[@]}" "$cadence_url/api/v1/projects/$project_key/release-pack" 2> /dev/null)"; then
+  # Show the server's reason (no release requested, already archived, ...).
+  log "Cadence refused the release pack: $(curl -sS --max-time 30 "${auth[@]}" "$cadence_url/api/v1/projects/$project_key/release-pack" | jq -r '.error // .' 2> /dev/null)"
+  exit 69
+fi
+
+if ! jq -e '.project.key and (.files | type == "object")' <<< "$pack_json" > /dev/null 2>&1; then
+  log "unexpected answer from $cadence_url (is the dashboard up to date?)"
+  exit 69
+fi
+repo_path="$(jq -r '.project.repoPath // ""' <<< "$pack_json")"
+repo="$workspace"
+if [ -n "$repo_path" ]; then
+  if [[ ! "$repo_path" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9][A-Za-z0-9._-]*)*$ ]]; then
+    log "invalid repo folder '$repo_path'"
+    exit 64
+  fi
+  repo="$repos_dir/$repo_path"
+fi
+if ! git -C "$repo" rev-parse --git-dir > /dev/null 2>&1; then
+  log "$repo is not a git repository"
+  exit 66
+fi
+
+ref=""
+for candidate in ${CADENCE_RELEASE_REF:-} master main HEAD; do
+  if git -C "$repo" rev-parse --verify --quiet "$candidate^{commit}" > /dev/null; then ref="$candidate"; break; fi
+done
+commit="$(git -C "$repo" rev-parse "$ref^{commit}")"
+log "$project_key: packing $repo at $ref ($commit) with $(jq -r '.entries' <<< "$pack_json") locker entries"
+
+mkdir -p "$bundles_dir"
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+stage="$tmp/stage"
+mkdir -p "$stage/$project_key"
+
+# The server names the files; accept only Markdown paths under journal/.
+while IFS= read -r path; do
+  if [[ ! "$path" =~ ^journal/[A-Za-z0-9._/-]+\.md$ || "$path" == *..* ]]; then
+    log "skipping unexpected file name '$path'"
+    continue
+  fi
+  mkdir -p "$stage/$project_key/$(dirname "$path")"
+  jq -r --arg p "$path" '.files[$p]' <<< "$pack_json" > "$stage/$project_key/$path"
+done < <(jq -r '.files | keys[]' <<< "$pack_json")
+
+jq -n --arg key "$project_key" --arg ref "$ref" --arg commit "$commit" --arg repo "${repo_path:-workspace}" \
+  --argjson entries "$(jq '.entries' <<< "$pack_json")" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+  '{project: $key, repo: $repo, ref: $ref, commit: $commit, lockerEntries: $entries, packedAt: $at}' \
+  > "$stage/$project_key/RELEASE.json"
+
+name="$project_key-$(date -u +%Y%m%d)-${commit:0:10}.tar.gz"
+git -C "$repo" archive --format=tar --prefix="$project_key/" "$commit" > "$tmp/bundle.tar"
+tar -rf "$tmp/bundle.tar" -C "$stage" "$project_key/journal" "$project_key/RELEASE.json"
+gzip -9 < "$tmp/bundle.tar" > "$tmp/$name"
+gzip -t "$tmp/$name"
+tar -tzf "$tmp/$name" "$project_key/RELEASE.json" > /dev/null
+
+mv "$tmp/$name" "$bundles_dir/$name"
+sha="$(sha256sum "$bundles_dir/$name" | cut -d' ' -f1)"
+printf '%s  %s\n' "$sha" "$name" > "$bundles_dir/$name.sha256"
+log "wrote $bundles_dir/$name ($(du -h "$bundles_dir/$name" | cut -f1))"
+
+if ! result="$(curl -fsS --max-time 60 -X POST "${auth[@]}" -H 'Content-Type: application/json' \
+      -d "$(jq -nc --arg b "$name" --arg s "$sha" --arg c "$commit" '{bundle: $b, sha256: $s, commit: $c}')" \
+      "$cadence_url/api/v1/projects/$project_key/release-complete")"; then
+  log "the bundle is written, but Cadence did not archive the project; run cadence-pack again"
+  exit 69
+fi
+echo "Released $project_key: $name, $(jq -r '.archivedEntries' <<< "$result") locker entries archived."

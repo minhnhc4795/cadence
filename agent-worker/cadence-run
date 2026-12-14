@@ -94,6 +94,11 @@ elif [ -n "$project_key" ]; then
     log "project $project_key not found in Cadence"
     exit 69
   fi
+  # A released, archived project has no bot work left: a scheduled run stops here, before any CLI starts.
+  if [ -n "$(jq -r '.archivedAt // ""' <<< "$project_json")" ]; then
+    log "project $project_key is released and archived: nothing to do"
+    exit 0
+  fi
   use_repo_folder "$(jq -r '.repoPath // ""' <<< "$project_json")" "project $project_key"
 fi
 
@@ -124,24 +129,57 @@ read -ra codex_args <<< "${CODEX_ARGS:---sandbox workspace-write --skip-git-repo
 read -ra claude_args <<< "${CLAUDE_ARGS:---allowedTools Bash,Edit,Read,Write,mcp__cadence}"
 read -ra agy_args <<< "${AGY_ARGS:---dangerously-skip-permissions}"
 
+# CADENCE_WEB=true (the PO and BA runs, for market and use-case research): live web search.
+# Set per run by the caller, never in /etc/cadence-agent.env.
+codex_global=()
+if [ "${CADENCE_WEB:-false}" = true ]; then
+  codex_global=(--search)
+  claude_args+=(--allowedTools WebSearch,WebFetch)
+  log "web search enabled for this run"
+fi
+
 # Label "orchestrate" (src/shared/workflow.ts): a large task the agent splits across subagents.
-# agy switches to its orchestrator model; codex turns on multi_agent_v2. Run telemetry marks it.
+# The main agent runs on CADENCE_ORCHESTRATE_<CLI>_MODEL and the prompt tells it to delegate each
+# part to a subagent on CADENCE_ORCHESTRATE_<CLI>_SUBAGENT_MODEL: neither CLI delegates unasked,
+# and both keep subagents on the main model unless told otherwise. Run telemetry marks the run.
 orchestrate=false
-if [ -n "${task_json:-}" ] && jq -e '.task.labels // [] | index("orchestrate")' <<< "$task_json" > /dev/null 2>&1; then
-  orchestrate=true
-  codex_args=(--enable multi_agent_v2 "${codex_args[@]}")
-  plain_agy_args=() skip=false
-  for arg in "${agy_args[@]}"; do
+orch_codex_model="${CADENCE_ORCHESTRATE_CODEX_MODEL:-gpt-6.3-astra}"
+orch_codex_effort="${CADENCE_ORCHESTRATE_CODEX_EFFORT:-medium}"
+orch_codex_sub="${CADENCE_ORCHESTRATE_CODEX_SUBAGENT_MODEL:-gpt-6-luna}"
+orch_agy_model="${CADENCE_ORCHESTRATE_AGY_MODEL:-gemini-4-neon-high}"
+orch_agy_sub="${CADENCE_ORCHESTRATE_AGY_SUBAGENT_MODEL:-gemini-4-hydrogen-high}"
+# Sets $stripped to the arguments without -m/--model and its value.
+strip_model_args() {
+  local skip=false arg
+  stripped=()
+  for arg in "$@"; do
     if $skip; then skip=false; continue; fi
     case "$arg" in
       --model | -m) skip=true; continue ;;
       --model=*) continue ;;
     esac
-    plain_agy_args+=("$arg")
+    stripped+=("$arg")
   done
-  agy_args=("${plain_agy_args[@]}" --model "${CADENCE_ORCHESTRATOR_MODEL:-gemini-pro-orchestrator}")
-  log "$task_key is labelled orchestrate: subagents enabled"
+}
+if [ -n "${task_json:-}" ] && jq -e '.task.labels // [] | index("orchestrate")' <<< "$task_json" > /dev/null 2>&1; then
+  orchestrate=true
+  strip_model_args "${codex_args[@]}"
+  codex_args=("${stripped[@]}" -m "$orch_codex_model" -c "model_reasoning_effort=$orch_codex_effort")
+  strip_model_args "${agy_args[@]}"
+  agy_args=("${stripped[@]}" --model "$orch_agy_model")
+  log "$task_key is labelled orchestrate: main agent delegates parts to subagents"
 fi
+
+# The delegation brief, for the CLI that actually runs (the capacity monitor may switch it).
+delegation_note() {
+  local how
+  case "$agent" in
+    codex) how="call spawn_agent with model \"$orch_codex_sub\", fork_turns \"none\" and a self-contained message" ;;
+    agy) how="call invoke_subagent with Model \"$orch_agy_sub\" (define the subagent with define_subagent first) and a self-contained prompt" ;;
+    *) return ;;
+  esac
+  printf '%s' "Delegation (this task is labelled orchestrate). Plan first, then delegate. 1) Read the code yourself and write a concrete plan: split the work into independent parts that do not edit the same files, and for each part list the exact files to create or change, the exports with their signatures, the behaviour and edge cases, the test cases to write and the command that verifies them. 2) Write the shared pieces (types, interfaces, registries, index exports) yourself first. 3) For each part, $how. The brief is that part of the plan plus the existing code it needs, pasted in (types, fixtures, helpers), so the subagent does not explore the repo: tell it to read and edit only the files named in the brief, to run only its own tests and to report what it changed. Start the parts that can run at the same time together, then wait for their results. 4) Review each result against the plan, integrate, and run the full test and build yourself. Do not delegate a part smaller than a few minutes of work."
+}
 
 # Telemetry: every CLI runs with JSON output, so its token usage can be read afterwards.
 # The agent's answer is printed as plain text, followed by one CADENCE_USAGE=<json> line.
@@ -151,11 +189,13 @@ err_file="$(mktemp)"
 trap 'rm -f "$out_file" "$last_file" "$err_file"' EXIT
 
 build_command() {
+local run_prompt="$prompt"
+if $orchestrate; then run_prompt+=$'\n\n'"$(delegation_note)"; fi
 
 case "$agent" in
-  codex)       cmd=(codex exec --json -o "$last_file" "${codex_args[@]}" "$prompt") ;;
+  codex)       cmd=(codex "${codex_global[@]}" exec --json -o "$last_file" "${codex_args[@]}" "$run_prompt") ;;
   claude-code) cmd=(claude -p "$prompt" --output-format json "${claude_args[@]}") ;;
-  agy)         cmd=(agy -p "$prompt" --output-format json "${agy_args[@]}") ;;
+  agy)         cmd=(agy -p "$run_prompt" --output-format json "${agy_args[@]}") ;;
   *)
     echo "cadence-run: unknown agent CLI '$agent' (use codex, claude-code or agy)" >&2
     exit 64
@@ -181,10 +221,58 @@ arg_model() {
   done
 }
 
+# Token totals of the subagents a run started, nested ones included, as
+# {count, in, cached, out, reasoning}: neither CLI counts them in the main agent's usage.
+# $1: the main thread or conversation id, $2: how many minutes back to look for their logs.
+subagent_usage() {
+  local root="$1" mins="$2" f d
+  {
+    case "$agent" in
+      codex)
+        # A subagent's rollout names its parent thread in session_meta.source.
+        find "$HOME/.codex/sessions" -name 'rollout-*.jsonl' -mmin "-$mins" -print0 2> /dev/null |
+          while IFS= read -r -d '' f; do
+            jq -sc '{id: .[0].payload.id,
+                parent: ((.[0].payload.source | objects | .subagent.thread_spawn.parent_thread_id) // null),
+                u: ([.[] | select(.type == "event_msg" and .payload.type == "token_count")
+                     | .payload.info.total_token_usage // empty] | last // {})}' "$f" 2> /dev/null || true
+          done
+        ;;
+      agy)
+        # A subagent's first step is the brief from its parent: "... sender=<conversation id> ...".
+        find "$HOME/.gemini/antigravity-cli/brain" -mindepth 1 -maxdepth 1 -type d -mmin "-$mins" -print0 2> /dev/null |
+          while IFS= read -r -d '' d; do
+            f="$d/.system_generated/logs/transcript.jsonl"
+            [ -f "$f" ] || continue
+            jq -Rnc --arg id "${d##*/}" '[inputs | fromjson? | objects] as $s
+              | ($s | map(select(.model))) as $m
+              | {id: $id,
+                 parent: (($s[0].content // "") | tostring | (capture("sender=(?<p>[A-Za-z0-9-]{8,64})") | .p) // null),
+                 u: {input_tokens: ($m | map(.input_tokens + (.cache_read_tokens // 0)) | add // 0),
+                     cached_input_tokens: ($m | map(.cache_read_tokens // 0) | add // 0),
+                     output_tokens: ($m | map(.output_tokens) | add // 0)}}' "$f" 2> /dev/null || true
+          done
+        ;;
+    esac
+  } | jq -sc --arg root "$root" '
+      . as $all
+      | {ids: [$root], acc: []}
+      | until(.ids | length == 0;
+          .ids as $ids
+          | [$all[] | select(.parent as $p | $p != null and ($ids | index($p)) != null)] as $kids
+          | {ids: [$kids[].id], acc: (.acc + $kids)})
+      | .acc
+      | {count: length,
+         in: (map(.u.input_tokens // 0) | add // 0),
+         cached: (map(.u.cached_input_tokens // 0) | add // 0),
+         out: (map(.u.output_tokens // 0) | add // 0),
+         reasoning: (map(.u.reasoning_output_tokens // 0) | add // 0)}'
+}
+
 # Prints the agent's answer, then CADENCE_USAGE=<json>. Fields a CLI does not report are left
 # out, never set to 0. Unparseable output (a CLI error in plain text) is passed through as is.
 report_run() {
-  local duration_ms="$1" text usage model=""
+  local duration_ms="$1" text usage model="" root_id="" sub
   case "$agent" in
     claude-code)
       text="$(jq -r '.result // empty' "$out_file" 2> /dev/null)" || text=""
@@ -226,9 +314,9 @@ report_run() {
       # Model: an explicit -m/--model, else what the session actually used (its rollout log
       # records it per turn), else the default in config.toml.
       model="$(arg_model "${codex_args[@]}")"
+      root_id="$(jq -Rrn '[inputs | fromjson? | select(.type == "thread.started") | .thread_id] | first // empty' "$out_file" 2> /dev/null)" || root_id=""
       if [ -z "$model" ]; then
-        local thread_id session_file
-        thread_id="$(jq -Rrn '[inputs | fromjson? | select(.type == "thread.started") | .thread_id] | first // empty' "$out_file" 2> /dev/null)" || thread_id=""
+        local thread_id="$root_id" session_file
         if [[ "$thread_id" =~ ^[A-Za-z0-9-]{8,64}$ ]]; then
           session_file="$(find "$HOME/.codex/sessions" -name "rollout-*-$thread_id.jsonl" -print -quit 2> /dev/null)"
           if [ -n "$session_file" ]; then
@@ -256,9 +344,9 @@ report_run() {
       # agy's JSON has no model; its conversation transcript names the model of every step.
       # Take an explicit --model, else the model most steps used.
       model="$(arg_model "${agy_args[@]}")"
+      root_id="$(jq -r '.conversation_id // empty' "$out_file" 2> /dev/null)" || root_id=""
       if [ -z "$model" ]; then
-        local conversation_id transcript
-        conversation_id="$(jq -r '.conversation_id // empty' "$out_file" 2> /dev/null)" || conversation_id=""
+        local conversation_id="$root_id" transcript
         if [[ "$conversation_id" =~ ^[A-Za-z0-9-]{8,64}$ ]]; then
           transcript="$HOME/.gemini/antigravity-cli/brain/$conversation_id/.system_generated/logs/transcript.jsonl"
           if [ -f "$transcript" ]; then
@@ -271,6 +359,18 @@ report_run() {
   esac
   if [ -z "${text//[[:space:]]/}" ]; then text="$(cat "$out_file")"; fi
   [ -n "$usage" ] || usage='{}'
+  if [[ "$root_id" =~ ^[A-Za-z0-9-]{8,64}$ && "$usage" != '{}' ]]; then
+    sub="$(subagent_usage "$root_id" "$((duration_ms / 60000 + 5))")" || sub=""
+    if [ -n "$sub" ] && [ "$(jq -r '.count' <<< "$sub" 2> /dev/null)" -gt 0 ] 2> /dev/null; then
+      log "subagents: $sub (added to the run's usage)"
+      usage="$(jq -c --argjson s "$sub" '
+        .inputTokens = ((.inputTokens // 0) + $s.in)
+        | .cachedInputTokens = ((.cachedInputTokens // 0) + $s.cached)
+        | .outputTokens = ((.outputTokens // 0) + $s.out)
+        | (if .reasoningTokens != null then .reasoningTokens += $s.reasoning else . end)
+        | .totalTokens = .inputTokens + .outputTokens' <<< "$usage")" || true
+    fi
+  fi
   printf '%s\n' "$text"
   echo
   printf 'CADENCE_USAGE=%s\n' "$(jq -c --argjson d "$duration_ms" --arg a "$agent" --arg m "$model" --argjson o "$orchestrate" \

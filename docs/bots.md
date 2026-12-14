@@ -1,19 +1,21 @@
 # Role bots: PO, BA, SM, Bug Police, QC, Tech Lead
 
-Cadence wakes the next role through a project-specific n8n webhook when work changes. Platform bots can also run manually or on a schedule. The Dev runner is not one of them: it is the dispatch workflow ([agent-setup.md](agent-setup.md), step 6) and runs a task as soon as it reaches In Progress.
+Cadence wakes the next role through a project-specific n8n webhook when work changes. The PO, BA and SM also run on a schedule, so their routine work (research, business analysis, coordination) happens even when the board is quiet. Platform bots can also run manually or on a schedule. The Dev runner is not one of them: it is the dispatch workflow ([agent-setup.md](agent-setup.md), step 6) and runs a task as soon as it reaches In Progress.
 
 **Bots are per project.** A new project has no bots until you create them. Its tickets then stay where they are; this is the most common reason for "the workflow does not run".
 
-| Bot | Runner trigger | Reads | Writes | Prompt |
-| --- | --- | --- | --- | --- |
-| PO | new idea or all stories delivered | epics in `idea`, roadmap | epic vision, `idea` → `active` / `rejected`, `active` → `done` | [po.md](bots/prompts/po.md) |
-| BA | epic activated or ticket enters backlog | `active` epics, `backlog` | stories under epics, descriptions with AC and TDD, labels, `backlog` → `ready` | [ba.md](bots/prompts/ba.md) |
-| SM | ready, sprint start or freed WIP slot | active sprint | `ready` → `in_progress` (this dispatches the Dev runner), retries | [sm.md](bots/prompts/sm.md) |
-| Bug Police | enters review | `in_review` | audit reviews and findings | [bug-police.md](bots/prompts/bug-police.md) |
-| QC | audit passes in review | audited `in_review` | QC reviews with CI evidence (a pass moves to `ready_to_merge`) | [qc.md](bots/prompts/qc.md) |
-| Tech Lead | ready to merge | `ready_to_merge` | merge `--no-ff` into `sprint-<N>`, `ready_to_release` or `merge-conflict` | [tech-lead.md](bots/prompts/tech-lead.md) |
+| Bot | Event trigger | Schedule (default) | Reads | Writes | Prompt |
+| --- | --- | --- | --- | --- | --- |
+| PO | new idea, or all stories of an epic delivered | weekdays 07:30 | epics, its locker, the web (comparable products) | epic vision, `idea` → `proposed` / `rejected` (duplicate), new `proposed` epics from research, `active` → `done`, its locker | [po.md](bots/prompts/po.md) |
+| BA | epic approved, or ticket enters backlog | weekdays 09:00 | `active` epics, `backlog`, `ready`, both lockers, the web (real-world use cases) | stories under epics, descriptions with use case, AC and TDD, labels, `backlog` → `ready`, its locker | [ba.md](bots/prompts/ba.md) |
+| SM | ready, sprint start, freed WIP slot, or failed run | weekdays hourly 08:15–18:15 | active sprint, worker quota, agent runs | CLI assignment by quota, `ready` → `in_progress` (this dispatches the Dev runner), retries | [sm.md](bots/prompts/sm.md) |
+| Bug Police | enters review | — | `in_review` | audit reviews and findings | [bug-police.md](bots/prompts/bug-police.md) |
+| QC | audit passes in review | — | audited `in_review` | QC reviews with CI evidence (a pass moves to `ready_to_merge`) | [qc.md](bots/prompts/qc.md) |
+| Tech Lead | ready to merge | — | `ready_to_merge` | merge `--no-ff` into `sprint-<N>`, `ready_to_release` or `merge-conflict` | [tech-lead.md](bots/prompts/tech-lead.md) |
 
 Every prompt is [`_common.md`](bots/prompts/_common.md) followed by the role file, with `{{PROJECT}}` replaced by the project key. Change the prompts in this repo, not in the scheduler: both ways below read the files, so an edit reaches every bot of every project.
+
+**Epics need a human.** The PO proposes epics, shaped from your ideas or brainstormed from research into products of the same domain; it keeps at most 3 waiting. They appear in **Epics → Proposed**, and the Epics tab shows how many wait. Open one and **Approve** it (it becomes active and the BA splits it) or **Reject** it (write the reason in the description first: the PO reads it before proposing again). The server refuses a bot that tries to activate an epic or reject a proposal.
 
 You need only the bots whose stages you want automated. With only an SM, for example, you write and refine tickets yourself, and the bot dispatches them when eligible.
 
@@ -72,7 +74,7 @@ For Cursor, add the server to `~/.cursor/mcp.json` (or `.cursor/mcp.json` in the
 **With the app's own scheduler,** if it has one that runs locally (for example the Codex app's automations), create one scheduled run per bot:
 
 - working folder: the project repo, for example `D:\Repo\army-men`;
-- schedule: the time from the table above;
+- schedule: the time from the table above (Schedule column);
 - prompt:
 
   ```text
@@ -109,6 +111,10 @@ sed 's/{{PROJECT}}/AM/g' /workspace/docs/bots/prompts/_common.md /workspace/docs
 - `CADENCE_PROJECT=AM` makes `cadence-run` look the project up in Cadence and run in its repo folder (`/repos/army-men`). A wrong key stops the run (exit 69) instead of using another repo.
 - A bot runs **in the repo's working tree**, not in a clone, which is why the prompts tell it to look at branches in a `git worktree` only. Two runs in the same repo wait for each other; runs in different repos do not.
 
+**Schedules.** The workflow has a Schedule Trigger for the PO, the BA and the SM next to their webhooks, wired to the same SSH node. A scheduled run and an event run of the same project wait for each other on the worker. Times are in the workflow's timezone (`-Timezone`, below) or n8n's `GENERIC_TIMEZONE`. A scheduled run of an archived project stops before any CLI starts.
+
+**Web research.** The PO and BA commands set `CADENCE_WEB=true`: `cadence-run` turns on live web search (`codex --search`; `WebSearch,WebFetch` for Claude Code). Agy uses its own built-in search, if its model has one.
+
 ### Set it up
 
 1. The worker needs `cadence-run` with `CADENCE_PROJECT` support. Rebuild it once after updating this repo: `docker compose up -d --build` in `agent-worker/`.
@@ -122,7 +128,11 @@ For another project, import the file again and add its key to the allowlist. Eac
 To prepare steps 2–3 in PowerShell, use the SSH credential ID and name from the existing dispatcher. The ID is the n8n reference, never the private key.
 
 ```powershell
-.\docs\bots\build-runner-bots.ps1 -Project AM,ABP -SshCredentialId '<id>' -SshCredentialName 'Cadence Agent Worker'
+.\docs\bots\build-runner-bots.ps1 -Project AM,ABP -SshCredentialId '<id>' -SshCredentialName 'Cadence Agent Worker' -Timezone Asia/Ho_Chi_Minh
+
+# Other times (cron), one schedule off, or none at all
+.\docs\bots\build-runner-bots.ps1 -Project AM -SshCredentialId '<id>' -SmCron '*/30 8-18 * * 1-5' -BaCron ''
+.\docs\bots\build-runner-bots.ps1 -Project AM -SshCredentialId '<id>' -NoSchedule
 ```
 
 Import each generated file from `data/runner-bots/` once, then select the credentials and follow steps 4–5. The files are inactive. Select the header credential before publishing. Regenerating them overwrites the local copies only.
@@ -150,3 +160,30 @@ With `CADENCE_BALANCE=true` (the worker default), **Agent Usage → Quota remain
 At execution time, each Dev or role run requested as Codex or Agy uses the higher of the two scores. The score is the smaller remaining percentage across the five-hour and weekly windows divided by one plus the number of active runs on that CLI. Ties favor the requested CLI. Known capacity takes precedence over unknown capacity. Claude Code stays pinned. Set `CADENCE_BALANCE=false` in the worker environment and recreate it to disable the monitor and keep assignments fixed.
 
 A quota rejection pauses that CLI for ten minutes. A rejected start may switch to the other CLI. Runs that already reported tool actions are never automatically replayed. If both accounts are exhausted the worker checks again every 30 seconds for up to `CADENCE_LOCK_WAIT` (default 3600 seconds), then exits with code 75. A failed role must be triggered again after that timeout. The worker reports the final CLI in `CADENCE_USAGE`. The historical charts count Dev runs, while the quota panel includes active role bots.
+
+## Lockers: the PO's and BA's memory
+
+Each project gives the PO and the BA a locker in Cadence's database (table `bot_lockers`, pgvector):
+
+- **journal**: one entry per run, what the bot looked at, decided and why, and what it means to do next.
+- **knowledge**: one current note per subject, rewritten as the bot learns. The PO keeps `Product overview`, `Competitor: <name>` and `Feature gaps`; the BA keeps `Business model` and `Use case: <name>`.
+
+The bots use `cadence_locker_search` (by meaning), `cadence_locker_list` and `cadence_locker_write`. Each entry is embedded with bge-m3 through `EMBEDDINGS_URL` in the dashboard's `.env` (default: the llama.cpp server at `http://host.docker.internal:8101/v1/embeddings`, 1024 dimensions). If that service is down, entries are saved without a vector and found by full-text search; the dashboard embeds them within 10 minutes of it coming back. Set `EMBEDDINGS_URL=` to use full-text search only.
+
+**Check:** `curl -s -H "Authorization: Bearer <token>" "http://localhost:3001/api/v1/lockers?project=AM&role=po"` lists the PO's latest entries.
+
+## Release and archive a project
+
+When a project is finished, a human opens its settings (**Edit project**) and clicks **Release & archive**:
+
+1. Cadence records the request and wakes the `release` webhook of the project's runner workflow, which runs `CADENCE_PROJECT=<KEY> cadence-pack` on the worker. No agent CLI runs.
+2. `cadence-pack` takes the project repo at `CADENCE_RELEASE_REF` (default `master`, then `main`, then `HEAD`), adds both lockers as Markdown under `<KEY>/journal/` and a `RELEASE.json`, and writes `<KEY>-<date>-<commit>.tar.gz` and its `.sha256` to the bundles folder: `data/releases/` in this repo (`CADENCE_BUNDLES` in `agent-worker/.env`).
+3. Only once the bundle is verified, Cadence archives the lockers (their vectors are dropped, the text stays for reference), marks the project archived, and the bots stop running for it.
+
+Without runner bots for the project, the dashboard says so; run the same command yourself:
+
+```sh
+docker exec -u agent cadence-agent-worker bash -lc 'CADENCE_PROJECT=AM cadence-pack'
+```
+
+**Reopen project** in the same dialog undoes the archive (or cancels a pending release). Archived locker entries stay in their bundle; the bots start a fresh locker.

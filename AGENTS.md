@@ -13,6 +13,8 @@ Cadence is a sprint board (React + Vite, `src/`) with an Express API, an MCP ser
 | REST API, dispatch to n8n, review gate | `server.ts` |
 | Supabase data access | `server/store.ts` |
 | MCP tools (`cadence_*`) | `server/mcp.ts` |
+| PO/BA lockers (pgvector journal and knowledge), release bundles | `server/lockers.ts`, `agent-worker/cadence-pack` |
+| Which role an event wakes | `server/roleBots.ts`; schedules in `docs/bots/n8n-role-bots.json` |
 | n8n workflow JSON and agent prompt builder | `src/shared/agentCommands.ts` |
 | Schema | `supabase/migrations/NNNN_*.sql`: idempotent, applied on every `docker compose up` in `supabase/` |
 | Agent runner on the worker | `agent-worker/cadence-run` (bash; the image strips CRLF) |

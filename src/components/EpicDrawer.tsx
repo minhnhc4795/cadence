@@ -45,6 +45,21 @@ export function EpicDrawer({ epic, tasks, onOpenTask, onAddStory, onClose, onSav
   const progress = useMemo(() => epicProgress(epic.id, tasks), [tasks, epic.id]);
   const stateDef = EPIC_STATES.find((s) => s.id === epicState)!;
 
+  /** Approve or reject a proposal, keeping any edits made in the form. */
+  async function decide(next: EpicState) {
+    if (!title.trim()) return;
+    setSaving(true);
+    setError(null);
+    try {
+      await onSave(epic.id, { title: title.trim(), description: description.trim(), priority, epicState: next, labels });
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not save the epic.');
+    } finally {
+      setSaving(false);
+    }
+  }
+
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     if (!title.trim()) return;
@@ -122,6 +137,34 @@ export function EpicDrawer({ epic, tasks, onOpenTask, onAddStory, onClose, onSav
             <p className="mt-1 text-right font-mono text-[11px] tabular-nums text-slate-400">{description.length}/8000</p>
           </div>
 
+          {epic.epicState === 'proposed' && (
+            <div className="rounded-md border border-amber-200 bg-amber-50 p-3 dark:border-amber-900/60 dark:bg-amber-950/30">
+              <p className="text-xs font-medium text-amber-900 dark:text-amber-200">The PO proposes this epic.</p>
+              <p className="mt-0.5 text-[11px] leading-snug text-amber-800 dark:text-amber-300">
+                Read the vision, scope and success criteria above. Approving makes it active and hands it to the BA. To reject it, add the
+                reason to the description first.
+              </p>
+              <div className="mt-2 flex gap-2">
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={() => void decide('active')}
+                  className="rounded-md bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-700 disabled:opacity-50"
+                >
+                  Approve
+                </button>
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={() => void decide('rejected')}
+                  className="rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                >
+                  Reject
+                </button>
+              </div>
+            </div>
+          )}
+
           <div className="grid grid-cols-2 gap-4">
             <div>
               <label htmlFor="epic-state" className="block text-xs font-medium text-slate-600 dark:text-slate-400">
@@ -196,8 +239,8 @@ export function EpicDrawer({ epic, tasks, onOpenTask, onAddStory, onClose, onSav
             )}
             {children.length === 0 ? (
               <p className="mt-3 text-xs text-slate-500 dark:text-slate-400">
-                {epicState === 'idea'
-                  ? 'No stories yet. Once the PO makes it active, the BA splits it into 1–3 AU stories.'
+                {epicState === 'idea' || epicState === 'proposed'
+                  ? 'No stories yet. Once it is approved (active), the BA splits it into 1–3 AU stories.'
                   : 'No stories yet. The BA creates them with this epic set, or add one here.'}
               </p>
             ) : (

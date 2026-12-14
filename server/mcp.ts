@@ -111,9 +111,12 @@ export function createCadenceMcpServer(ctx: CadenceMcpContext): McpServer {
         `Tasks move through ${TASK_STATUS_IDS.join(' -> ')}. ` +
         'Use cadence_list_members for assignee ids, or pass agentCli to assign an agent CLI. ' +
         'Bug Police and QC record their results with cadence_add_review, which moves the ticket; read them with cadence_list_reviews. ' +
-        'Epics hold the product vision above the stories: a human logs a rough idea (epicState idea), the PO shapes it and sets it active, ' +
+        'Epics hold the product vision above the stories: a human logs a rough idea (epicState idea), or the PO brainstorms one; ' +
+        'the PO shapes it and sets it proposed; only a human approves it (active) or rejects it; ' +
         'the BA splits an active epic into 1-3 AU backlog stories created with epic set to its key. ' +
-        'Use cadence_list_epics / cadence_get_epic / cadence_create_epic / cadence_update_epic; cadence_list_tasks leaves epics out.',
+        'Use cadence_list_epics / cadence_get_epic / cadence_create_epic / cadence_update_epic; cadence_list_tasks leaves epics out. ' +
+        'The PO and the BA each keep a locker (journal and knowledge base) of the project: cadence_locker_search before you research, ' +
+        'cadence_locker_write what you learned and decided. The SM reads the worker quota with cadence_get_agent_capacity.',
     }
   );
 
@@ -130,7 +133,8 @@ export function createCadenceMcpServer(ctx: CadenceMcpContext): McpServer {
         ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
       },
       body: body !== undefined ? JSON.stringify(body) : undefined,
-      signal: AbortSignal.timeout(15_000),
+      // Locker writes and searches embed their text first.
+      signal: AbortSignal.timeout(30_000),
     });
     const text = await response.text();
     let data: unknown = text;
@@ -314,7 +318,8 @@ export function createCadenceMcpServer(ctx: CadenceMcpContext): McpServer {
     {
       title: 'Create epic',
       description:
-        'Create an epic: a goal above the stories. It is never in a sprint and never dispatched; its stories are. Defaults: epicState idea, priority medium.',
+        'Create an epic: a goal above the stories. It is never in a sprint and never dispatched; its stories are. ' +
+        'A bot creates it as idea or proposed (awaiting human approval). Defaults: epicState idea, priority medium.',
       inputSchema: {
         project: projectRef.optional(),
         title: z.string().min(1).max(180),
@@ -339,7 +344,8 @@ export function createCadenceMcpServer(ctx: CadenceMcpContext): McpServer {
       title: 'Update epic',
       description:
         'Update an epic: rewrite its description (vision, scope, success criteria), change priority or labels, or move it ' +
-        'idea -> active (PO accepted), -> done (every story delivered and criteria met) or -> rejected (say why in the description). ' +
+        'idea -> proposed (PO shaped it; a human approves it), idea -> rejected (duplicate; say why in the description), ' +
+        'active -> done (every story delivered and criteria met). Only a human sets active or rejects a proposed epic. ' +
         'To attach a story, use cadence_update_task with epic set to this key.',
       inputSchema: {
         idOrKey: z.string().min(1).describe('Issue key of the epic (e.g. CAD-40) or id.'),
@@ -484,6 +490,84 @@ export function createCadenceMcpServer(ctx: CadenceMcpContext): McpServer {
       annotations: readOnly,
     },
     (args) => run(() => api('GET', '/runs', { query: args }))
+  );
+
+  // ---- Lockers (PO and BA) ----
+  const lockerRole = z.enum(['po', 'ba']).describe('Whose locker: po or ba.');
+  const lockerKind = z
+    .enum(['journal', 'knowledge'])
+    .describe('journal: one dated entry per run (what you looked at, decided and why). knowledge: one current note per subject, rewritten as you learn.');
+
+  server.registerTool(
+    'cadence_locker_search',
+    {
+      title: 'Search lockers',
+      description:
+        'Search the PO and BA lockers of a project by meaning (falls back to full text when embeddings are down). ' +
+        'Run it before researching or analysing: reuse what is known instead of redoing it. Leave role out to search both lockers.',
+      inputSchema: {
+        project: projectRef,
+        q: z.string().min(1).max(1000).describe('What you are looking for, in plain words.'),
+        role: lockerRole.optional(),
+        kind: lockerKind.optional(),
+        limit: z.number().int().min(1).max(50).optional(),
+      },
+      annotations: readOnly,
+    },
+    (args) => run(() => api('GET', '/lockers/search', { query: args }))
+  );
+
+  server.registerTool(
+    'cadence_locker_list',
+    {
+      title: 'List locker entries',
+      description: 'Latest entries of a locker, newest first: your recent journal, or the titles of your knowledge notes.',
+      inputSchema: {
+        project: projectRef,
+        role: lockerRole.optional(),
+        kind: lockerKind.optional(),
+        limit: z.number().int().min(1).max(200).optional(),
+      },
+      annotations: readOnly,
+    },
+    (args) => run(() => api('GET', '/lockers', { query: args }))
+  );
+
+  server.registerTool(
+    'cadence_locker_write',
+    {
+      title: 'Write to a locker',
+      description:
+        'Write to your own locker (the PO writes role po, the BA role ba). kind journal adds an entry; kind knowledge writes the note with ' +
+        'this title, replacing an existing one with the same title, so send the whole updated note. Cite sources (URLs) in the body. ' +
+        'A released, archived project is read-only.',
+      inputSchema: {
+        project: projectRef,
+        role: lockerRole,
+        kind: lockerKind,
+        title: z.string().min(1).max(180).describe('journal: a short headline of the run. knowledge: the subject, e.g. "Competitor: Linear" or "Use case: offline reading".'),
+        body: z.string().min(1).max(20000).describe('Markdown.'),
+        tags: z.array(z.string().max(24)).max(6).optional(),
+        taskKey: z.string().max(64).optional().describe('Ticket or epic the entry is about.'),
+      },
+      annotations: write,
+    },
+    (args) => run(() => api('POST', '/lockers', { body: args }))
+  );
+
+  // ---- Worker capacity (SM) ----
+  server.registerTool(
+    'cadence_get_agent_capacity',
+    {
+      title: 'Get agent capacity',
+      description:
+        'Remaining quota of the agent worker CLIs, shared by every project: for codex and agy, remaining % of the 5-hour (short) and weekly ' +
+        'windows with reset times (ms epoch), active runs, and blockedUntil when a CLI is paused after a quota rejection. ' +
+        'null when the worker has not reported yet. Claude Code is not metered here.',
+      inputSchema: {},
+      annotations: readOnly,
+    },
+    () => run(() => api('GET', '/agent-capacity'))
   );
 
   return server;

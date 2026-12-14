@@ -11,7 +11,7 @@ export type TaskPriority = 'low' | 'medium' | 'high' | 'urgent';
 /** `epic` groups stories under one goal; it is never in a sprint and never dispatched. */
 export type TaskType = 'story' | 'bug' | 'task' | 'chore' | 'epic';
 /** An epic's lifecycle (instead of the seven delivery statuses). Rules live in ./workflow.ts. */
-export type EpicState = 'idea' | 'active' | 'done' | 'rejected';
+export type EpicState = 'idea' | 'proposed' | 'active' | 'done' | 'rejected';
 export type AgentCliKind = 'codex' | 'claude-code' | 'agy';
 export type AssigneeKind = 'human' | 'agent';
 export type PipelineState = 'idle' | 'queued' | 'claimed' | 'running' | 'completed' | 'failed';
@@ -25,6 +25,32 @@ export interface Project {
   /** Repo folder under the agent worker's repos root (e.g. `audiobook-pipeline`); empty = the worker's default workspace. */
   repoPath: string;
   createdAt: string;
+  /** Set when a human asked to release and archive the project; the worker is packing it. */
+  releaseRequestedAt?: string;
+  /** Set when the project was released and archived: the bots leave it alone. */
+  archivedAt?: string;
+  /** File name of the release bundle (codebase and bot lockers) under the worker's bundles folder. */
+  releaseBundle?: string;
+}
+
+/** The PO's and the BA's lockers: a journal (one entry per run) and a knowledge base (one note per subject). */
+export type LockerRole = 'po' | 'ba';
+export type LockerKind = 'journal' | 'knowledge';
+
+export interface LockerEntry {
+  id: string;
+  projectId: string;
+  role: LockerRole;
+  kind: LockerKind;
+  title: string;
+  body: string;
+  tags: string[];
+  taskKey?: string;
+  createdAt: string;
+  updatedAt: string;
+  archivedAt?: string;
+  /** Cosine similarity, on semantic search results. */
+  score?: number;
 }
 
 export interface TeamMember {
