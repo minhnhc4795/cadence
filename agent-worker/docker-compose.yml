@@ -11,9 +11,13 @@ services:
         CLAUDE_CODE_VERSION: ${CLAUDE_CODE_VERSION:-latest}
         # stable, a version such as 1.85.0, or none to leave Rust out.
         RUST_TOOLCHAIN: ${RUST_TOOLCHAIN:-stable}
+        # msedge (Edge + Xvfb for Playwright), or none.
+        BROWSER: ${BROWSER:-msedge}
     container_name: cadence-agent-worker
     hostname: cadence-agent-worker
     init: true
+    # Chromium-based browsers crash on Docker's default 64 MB /dev/shm.
+    shm_size: 1gb
     environment:
       AUTHORIZED_KEYS: ${AUTHORIZED_KEYS:-}
       CADENCE_URL: ${CADENCE_URL:-http://cadence-dashboard:3000}
@@ -23,6 +27,8 @@ services:
       CODEX_ARGS: ${CODEX_ARGS:-}
       CLAUDE_ARGS: ${CLAUDE_ARGS:-}
       AGY_ARGS: ${AGY_ARGS:-}
+      CADENCE_BALANCE: ${CADENCE_BALANCE:-true}
+      CADENCE_ORCHESTRATOR_MODEL: ${CADENCE_ORCHESTRATOR_MODEL:-gemini-pro-orchestrator}
       CADENCE_LOCK_WAIT: ${CADENCE_LOCK_WAIT:-3600}
       # clone: each task in its own clone on branch agent/<KEY>, runs in parallel. shared: one at a time in /workspace.
       CADENCE_ISOLATION: ${CADENCE_ISOLATION:-clone}

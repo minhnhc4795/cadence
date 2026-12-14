@@ -310,6 +310,7 @@ const toAgentRun = (r: Row): AgentRun => {
     totalTokens: optNumber(r.total_tokens),
     costUsd: optNumber(r.cost_usd),
     numTurns: optNumber(r.num_turns),
+    orchestrated: r.orchestrated === true ? true : undefined,
   };
   for (const [key, value] of Object.entries(optional)) {
     if (value !== undefined) (run as unknown as Record<string, unknown>)[key] = value;
@@ -338,6 +339,7 @@ const fromAgentRun = (a: AgentRun): Row => ({
   total_tokens: a.totalTokens ?? null,
   cost_usd: a.costUsd ?? null,
   num_turns: a.numTurns ?? null,
+  orchestrated: a.orchestrated === true,
 });
 
 const fromActivity = (a: ActivityEvent): Row => ({
@@ -732,7 +734,7 @@ export class WorkspaceStore {
     return toSprint(row);
   }
 
-  public async updateSprint(sprintId: string, patch: SprintPatch): Promise<{ sprint: Sprint; rolledTasks: Task[]; releasedTasks: Task[] } | null> {
+  public async updateSprint(sprintId: string, patch: SprintPatch): Promise<{ sprint: Sprint; started: boolean; rolledTasks: Task[]; releasedTasks: Task[] } | null> {
     const sprint = await this.getSprint(sprintId);
     if (!sprint) return null;
 
@@ -801,7 +803,7 @@ export class WorkspaceStore {
       must(await this.db.from('sprints').update(row).eq('id', sprint.id), 'Update sprint');
     }
     const hydrated = (await this.listSprints(sprint.projectId)).find((s) => s.id === sprint.id) ?? sprint;
-    return { sprint: hydrated, rolledTasks, releasedTasks };
+    return { sprint: hydrated, started: row.status === 'active', rolledTasks, releasedTasks };
   }
 
   // ---- Activity ----

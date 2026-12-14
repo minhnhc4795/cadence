@@ -9,6 +9,7 @@ Project: **{{PROJECT}}**. Today is a working day; you run once, do your job, rep
 - **Status moves are hand-offs.** Move a task only along your own row of the workflow below. If something else looks wrong, say so in your report instead of fixing it.
 - **The repo.** Your working directory is the project's repo. Do not commit to, reset or check out a different branch in this working tree: a human may be using it. To look at or work on a branch, use a worktree and remove it afterwards:
   `git worktree add <tmp>/{{PROJECT}}-<KEY> <branch>` … `git worktree remove --force <tmp>/{{PROJECT}}-<KEY>`.
+  Add `--detach` when you only read or test the branch: a worktree with the branch checked out blocks the agent run that pushes to it, even after a crash.
   `<tmp>` is a temporary folder outside the repo: `/tmp` on Linux and in the agent worker, `$env:TEMP` on Windows.
 - **Idempotent.** If you run twice, the second run changes nothing new. Check the current state before every write.
 - **Short report at the end:** each task you changed (key, from → to, why), each one you skipped and why, and anything a human must decide.
@@ -25,4 +26,4 @@ Project: **{{PROJECT}}**. Today is a working day; you run once, do your job, rep
 | `ready_to_release` | Tech Lead | Human |
 | `done` | Human, at sprint close | — |
 
-Labels: exactly one **lane** (`code-only` is the only one agents run; `data-only`, `gpu-required`, `n8n-live`, `ops`, `device-test` are human lanes), one or two **origins** (`feature`, `quality`, `tech-debt`, `bug-police`, `qc-defect`, `docker-sec`, `security`), and **gates** (`epic`, `needs-split`, `audit-passed`, `audit-blocked`, `merge-conflict`, `sla-breach`). At most 6 labels per task.
+Labels: exactly one **lane** (`code-only` is the only one agents run; `data-only`, `gpu-required`, `n8n-live`, `ops`, `device-test` are human lanes), one or two **origins** (`feature`, `quality`, `tech-debt`, `bug-police`, `qc-defect`, `docker-sec`, `security`), and **gates** (`epic`, `needs-split`, `audit-passed`, `audit-blocked`, `merge-conflict`, `sla-breach`), plus an optional **run mode**: `orchestrate` on a large `code-only` task makes the agent split it across subagents. At most 6 labels per task.

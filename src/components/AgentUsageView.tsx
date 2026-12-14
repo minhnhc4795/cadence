@@ -1,8 +1,9 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { CheckCircle2, Download, XCircle } from 'lucide-react';
 import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis, type TooltipContentProps } from 'recharts';
 import type { NameType, ValueType } from 'recharts/types/component/DefaultTooltipContent';
-import type { AgentCliKind, AgentRun, Task } from '../shared/types.ts';
+import { workspaceApi } from '../lib/api.ts';
+import type { AgentCapacity, AgentCliKind, AgentRun, Task } from '../shared/types.ts';
 import {
   AGENT_CLIS,
   AGENT_CLI_COLORS,
@@ -63,6 +64,60 @@ function CliSwatch({ cli, darkMode }: { cli: AgentCliKind; darkMode: boolean }) 
 /** Tokens when reported, otherwise an explicit dash: unknown is never shown as 0. */
 const tokensCell = (t: UsageTotals) => (t.tokenReportedRuns > 0 ? formatTokens(t.totalTokens) : '—');
 const costCell = (t: UsageTotals) => (t.costReportedRuns > 0 ? formatCost(t.costUsd) : '—');
+
+function CapacityPanel() {
+  const [data, setData] = useState<AgentCapacity | null>(null);
+  useEffect(() => {
+    let disposed = false;
+    const load = async () => {
+      const snapshot = await workspaceApi.getCapacity().catch(() => null);
+      if (!disposed) setData(snapshot);
+    };
+    void load();
+    const timer = setInterval(load, 15000);
+    return () => { disposed = true; clearInterval(timer); };
+  }, []);
+
+  return (
+    <section aria-label="Worker capacity" className="space-y-3">
+      <h2 className="font-semibold text-slate-900 dark:text-slate-100">Quota remaining · All projects</h2>
+      <div className="grid gap-4 md:grid-cols-2">
+        {(['codex', 'agy'] as const).map(cli => {
+          const q = data?.[cli];
+          const fresh = q && Date.now() - q.checkedAt < 180000;
+          const blocked = q && q.blockedUntil > Date.now();
+          return (
+            <div key={cli} className="space-y-3 rounded-lg border border-slate-200 bg-white p-4 text-sm dark:border-slate-800 dark:bg-slate-900">
+              <div className="flex justify-between gap-2">
+                <strong className="text-slate-900 dark:text-slate-100">{AGENT_CLI_LABELS[cli]}</strong>
+                <span className="text-xs text-slate-500 dark:text-slate-400">
+                  {blocked ? 'Retry after ' + new Date(q.blockedUntil).toLocaleTimeString() :
+                    fresh ? q.active + ' running · ' + new Date(q.checkedAt).toLocaleTimeString() : 'Quota unavailable'}
+                </span>
+              </div>
+              {(['short', 'week'] as const).map(key => {
+                const value = fresh ? q[key].remaining : null;
+                const reset = fresh ? q[key].reset : null;
+                return (
+                  <div key={key}>
+                    <div className="mb-1 flex items-baseline gap-2 text-xs text-slate-600 dark:text-slate-300">
+                      <span>{key === 'short' ? '5 hours' : 'Weekly'}</span>
+                      {reset && <span className="text-slate-500 dark:text-slate-400">Resets {new Date(reset).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}</span>}
+                      <strong className="ml-auto tabular-nums">{value === null ? '—' : value + '%'}</strong>
+                    </div>
+                    <div className="h-1.5 overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800">
+                      {value !== null && <div className="h-full rounded-full" style={{ width: value + '%', background: value <= 10 ? STATUS_CRITICAL : AGENT_CLI_COLORS[cli].light }} />}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          );
+        })}
+      </div>
+    </section>
+  );
+}
 
 export function AgentUsageView({ runs, tasks, darkMode, onSelectTask }: AgentUsageViewProps) {
   const [rangeDays, setRangeDays] = useState<RangeDays>(30);
@@ -243,6 +298,8 @@ export function AgentUsageView({ runs, tasks, darkMode, onSelectTask }: AgentUsa
           </button>
         </div>
       </div>
+
+      <CapacityPanel />
 
       {/* KPI strip */}
       <div className="grid grid-cols-1 divide-y divide-slate-200 rounded-lg border border-slate-200 bg-white sm:grid-cols-2 sm:divide-y-0 lg:grid-cols-4 lg:divide-x dark:divide-slate-800 dark:border-slate-800 dark:bg-slate-900">
@@ -511,6 +568,11 @@ export function AgentUsageView({ runs, tasks, darkMode, onSelectTask }: AgentUsa
                         <CliSwatch cli={run.agentCli} darkMode={darkMode} />
                         {AGENT_CLI_LABELS[run.agentCli]}
                         {run.model ? <span className="text-slate-500 dark:text-slate-400">· {run.model}</span> : null}
+                        {run.orchestrated ? (
+                          <span className="rounded border border-violet-200 bg-violet-50 px-1 text-[10px] font-medium text-violet-800 dark:border-violet-900 dark:bg-violet-950/50 dark:text-violet-300">
+                            orchestrated
+                          </span>
+                        ) : null}
                       </span>
                     </td>
                     <td className="whitespace-nowrap px-5 py-2.5">

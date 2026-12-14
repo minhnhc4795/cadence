@@ -3,23 +3,26 @@
   "nodes": [
     {
       "parameters": {
-        "rule": {
-          "interval": [
-            {
-              "field": "cronExpression",
-              "expression": "0 8 * * 1-5"
-            }
-          ]
-        }
+        "httpMethod": "POST",
+        "path": "cadence-bots/PROJECT_KEY/po",
+        "authentication": "headerAuth",
+        "responseMode": "onReceived",
+        "options": {}
       },
-      "id": "schedule-po",
-      "name": "PO schedule",
-      "type": "n8n-nodes-base.scheduleTrigger",
-      "typeVersion": 1.2,
+      "id": "webhook-po",
+      "name": "PO webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
       "position": [
         200,
         120
-      ]
+      ],
+      "webhookId": "cadence-PROJECT_KEY-po",
+      "credentials": {
+        "httpHeaderAuth": {
+          "name": "Cadence Role Bots"
+        }
+      }
     },
     {
       "parameters": {
@@ -44,23 +47,26 @@
     },
     {
       "parameters": {
-        "rule": {
-          "interval": [
-            {
-              "field": "cronExpression",
-              "expression": "30 9 * * 1-5"
-            }
-          ]
-        }
+        "httpMethod": "POST",
+        "path": "cadence-bots/PROJECT_KEY/ba",
+        "authentication": "headerAuth",
+        "responseMode": "onReceived",
+        "options": {}
       },
-      "id": "schedule-ba",
-      "name": "BA schedule",
-      "type": "n8n-nodes-base.scheduleTrigger",
-      "typeVersion": 1.2,
+      "id": "webhook-ba",
+      "name": "BA webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
       "position": [
         200,
         300
-      ]
+      ],
+      "webhookId": "cadence-PROJECT_KEY-ba",
+      "credentials": {
+        "httpHeaderAuth": {
+          "name": "Cadence Role Bots"
+        }
+      }
     },
     {
       "parameters": {
@@ -85,23 +91,26 @@
     },
     {
       "parameters": {
-        "rule": {
-          "interval": [
-            {
-              "field": "cronExpression",
-              "expression": "0 10 * * 1-5"
-            }
-          ]
-        }
+        "httpMethod": "POST",
+        "path": "cadence-bots/PROJECT_KEY/sm",
+        "authentication": "headerAuth",
+        "responseMode": "onReceived",
+        "options": {}
       },
-      "id": "schedule-sm",
-      "name": "SM schedule",
-      "type": "n8n-nodes-base.scheduleTrigger",
-      "typeVersion": 1.2,
+      "id": "webhook-sm",
+      "name": "SM webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
       "position": [
         200,
         480
-      ]
+      ],
+      "webhookId": "cadence-PROJECT_KEY-sm",
+      "credentials": {
+        "httpHeaderAuth": {
+          "name": "Cadence Role Bots"
+        }
+      }
     },
     {
       "parameters": {
@@ -126,23 +135,26 @@
     },
     {
       "parameters": {
-        "rule": {
-          "interval": [
-            {
-              "field": "cronExpression",
-              "expression": "0 17 * * 1-5"
-            }
-          ]
-        }
+        "httpMethod": "POST",
+        "path": "cadence-bots/PROJECT_KEY/bug-police",
+        "authentication": "headerAuth",
+        "responseMode": "onReceived",
+        "options": {}
       },
-      "id": "schedule-bug-police",
-      "name": "Bug Police schedule",
-      "type": "n8n-nodes-base.scheduleTrigger",
-      "typeVersion": 1.2,
+      "id": "webhook-bug-police",
+      "name": "Bug Police webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
       "position": [
         200,
         660
-      ]
+      ],
+      "webhookId": "cadence-PROJECT_KEY-bug-police",
+      "credentials": {
+        "httpHeaderAuth": {
+          "name": "Cadence Role Bots"
+        }
+      }
     },
     {
       "parameters": {
@@ -167,23 +179,26 @@
     },
     {
       "parameters": {
-        "rule": {
-          "interval": [
-            {
-              "field": "cronExpression",
-              "expression": "0 18 * * 1-5"
-            }
-          ]
-        }
+        "httpMethod": "POST",
+        "path": "cadence-bots/PROJECT_KEY/qc",
+        "authentication": "headerAuth",
+        "responseMode": "onReceived",
+        "options": {}
       },
-      "id": "schedule-qc",
-      "name": "QC schedule",
-      "type": "n8n-nodes-base.scheduleTrigger",
-      "typeVersion": 1.2,
+      "id": "webhook-qc",
+      "name": "QC webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
       "position": [
         200,
         840
-      ]
+      ],
+      "webhookId": "cadence-PROJECT_KEY-qc",
+      "credentials": {
+        "httpHeaderAuth": {
+          "name": "Cadence Role Bots"
+        }
+      }
     },
     {
       "parameters": {
@@ -208,23 +223,26 @@
     },
     {
       "parameters": {
-        "rule": {
-          "interval": [
-            {
-              "field": "cronExpression",
-              "expression": "30 18 * * 1-5"
-            }
-          ]
-        }
+        "httpMethod": "POST",
+        "path": "cadence-bots/PROJECT_KEY/tech-lead",
+        "authentication": "headerAuth",
+        "responseMode": "onReceived",
+        "options": {}
       },
-      "id": "schedule-tech-lead",
-      "name": "Tech Lead schedule",
-      "type": "n8n-nodes-base.scheduleTrigger",
-      "typeVersion": 1.2,
+      "id": "webhook-tech-lead",
+      "name": "Tech Lead webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
       "position": [
         200,
         1020
-      ]
+      ],
+      "webhookId": "cadence-PROJECT_KEY-tech-lead",
+      "credentials": {
+        "httpHeaderAuth": {
+          "name": "Cadence Role Bots"
+        }
+      }
     },
     {
       "parameters": {
@@ -249,7 +267,7 @@
     }
   ],
   "connections": {
-    "PO schedule": {
+    "PO webhook": {
       "main": [
         [
           {
@@ -260,7 +278,7 @@
         ]
       ]
     },
-    "BA schedule": {
+    "BA webhook": {
       "main": [
         [
           {
@@ -271,7 +289,7 @@
         ]
       ]
     },
-    "SM schedule": {
+    "SM webhook": {
       "main": [
         [
           {
@@ -282,7 +300,7 @@
         ]
       ]
     },
-    "Bug Police schedule": {
+    "Bug Police webhook": {
       "main": [
         [
           {
@@ -293,7 +311,7 @@
         ]
       ]
     },
-    "QC schedule": {
+    "QC webhook": {
       "main": [
         [
           {
@@ -304,7 +322,7 @@
         ]
       ]
     },
-    "Tech Lead schedule": {
+    "Tech Lead webhook": {
       "main": [
         [
           {

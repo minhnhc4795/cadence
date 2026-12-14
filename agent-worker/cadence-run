@@ -109,6 +109,9 @@ fi
 
 # Tell the agent what this worker can and cannot run, so it verifies its work the right way.
 env_note="Agent worker environment: a Linux container. There is no Docker and no PowerShell here, so skip steps that need them (docker build/run/compose, .ps1 scripts) and say so in your summary."
+if [ -x /opt/microsoft/msedge/msedge ]; then
+  env_note+=" Microsoft Edge (Playwright channel msedge) and a virtual display (DISPLAY=:99) are installed, so browser tests run here, headed ones included. Run them rather than skipping them."
+fi
 if command -v cargo > /dev/null; then
   env_note+=" Rust is installed (cargo, clippy, rustfmt); CARGO_TARGET_DIR is preset, keep it."
 fi
@@ -121,11 +124,33 @@ read -ra codex_args <<< "${CODEX_ARGS:---sandbox workspace-write --skip-git-repo
 read -ra claude_args <<< "${CLAUDE_ARGS:---allowedTools Bash,Edit,Read,Write,mcp__cadence}"
 read -ra agy_args <<< "${AGY_ARGS:---dangerously-skip-permissions}"
 
+# Label "orchestrate" (src/shared/workflow.ts): a large task the agent splits across subagents.
+# agy switches to its orchestrator model; codex turns on multi_agent_v2. Run telemetry marks it.
+orchestrate=false
+if [ -n "${task_json:-}" ] && jq -e '.task.labels // [] | index("orchestrate")' <<< "$task_json" > /dev/null 2>&1; then
+  orchestrate=true
+  codex_args=(--enable multi_agent_v2 "${codex_args[@]}")
+  plain_agy_args=() skip=false
+  for arg in "${agy_args[@]}"; do
+    if $skip; then skip=false; continue; fi
+    case "$arg" in
+      --model | -m) skip=true; continue ;;
+      --model=*) continue ;;
+    esac
+    plain_agy_args+=("$arg")
+  done
+  agy_args=("${plain_agy_args[@]}" --model "${CADENCE_ORCHESTRATOR_MODEL:-gemini-pro-orchestrator}")
+  log "$task_key is labelled orchestrate: subagents enabled"
+fi
+
 # Telemetry: every CLI runs with JSON output, so its token usage can be read afterwards.
 # The agent's answer is printed as plain text, followed by one CADENCE_USAGE=<json> line.
 out_file="$(mktemp)"
 last_file="$(mktemp)"
-trap 'rm -f "$out_file" "$last_file"' EXIT
+err_file="$(mktemp)"
+trap 'rm -f "$out_file" "$last_file" "$err_file"' EXIT
+
+build_command() {
 
 case "$agent" in
   codex)       cmd=(codex exec --json -o "$last_file" "${codex_args[@]}" "$prompt") ;;
@@ -141,6 +166,8 @@ if ! command -v "${cmd[0]}" > /dev/null; then
   echo "cadence-run: '${cmd[0]}' is not installed in the agent worker" >&2
   exit 127
 fi
+}
+build_command
 
 # The value of -m/--model in a CLI's argument list, if any.
 arg_model() {
@@ -246,19 +273,72 @@ report_run() {
   [ -n "$usage" ] || usage='{}'
   printf '%s\n' "$text"
   echo
-  printf 'CADENCE_USAGE=%s\n' "$(jq -c --argjson d "$duration_ms" --arg a "$agent" --arg m "$model" \
-    '. + {agentCli: $a, durationMs: $d} + (if $m != "" then {model: $m} else {} end) | with_entries(select(.value != null))' \
+  printf 'CADENCE_USAGE=%s\n' "$(jq -c --argjson d "$duration_ms" --arg a "$agent" --arg m "$model" --argjson o "$orchestrate" \
+    '. + {agentCli: $a, durationMs: $d} + (if $m != "" then {model: $m} else {} end) + (if $o then {orchestrated: true} else {} end) | with_entries(select(.value != null))' \
     <<< "$usage" 2> /dev/null || printf '{"agentCli":"%s","durationMs":%s}' "$agent" "$duration_ms")"
 }
 
-# Runs the agent with stdout captured for report_run; sets run_code.
+# The monitor serializes reservations across repos. Wait for fresh quota without
+# launching a CLI when both accounts have reported exhaustion.
+pool=http://127.0.0.1:7318
 run_agent() {
-  local started ended
+  local started ended selected excluded="" limited deadline=$((SECONDS + lock_wait))
+  local assigned="$agent" balance=false
+  if [[ "$agent" =~ ^(codex|agy)$ && "${CADENCE_BALANCE:-true}" == true ]]; then balance=true; fi
   started="$(date +%s%3N)"
-  set +e
-  "${cmd[@]}" < /dev/null > "$out_file"
-  run_code=$?
-  set -e
+  while true; do
+    if $balance; then
+      if ! selected="$(curl -fsS --max-time 20 -X POST "$pool/reserve?pid=$$&cli=$agent&exclude=$excluded")"; then
+        log "capacity monitor unavailable, using assigned CLI"
+        selected="$agent"
+        balance=false
+      fi
+      if [ "$selected" = wait ]; then
+        if (( SECONDS >= deadline )); then
+          echo "No agent quota available within ${lock_wait}s"
+          run_code=75
+          return
+        fi
+        sleep 30
+        excluded=""
+        continue
+      fi
+      [[ "$selected" =~ ^(codex|agy)$ ]] || exit 69
+      agent="$selected"
+      log "selected $agent for ${task_key:-${project_key:-shared} bot}"
+      if [[ "$assigned" != "$agent" && -n "${task_json:-}" ]] && jq -e '.task.pipelineState == "running" or .task.pipelineState == "claimed"' <<< "$task_json" >/dev/null; then
+        curl -fsS --max-time 10 -X PATCH -H "Authorization: Bearer $CADENCE_TOKEN" -H 'Content-Type: application/json' \
+          -d "$(jq -nc --arg cli "$agent" '{agentCli:$cli}')" "$cadence_url/api/v1/tasks/$task_key" >/dev/null || log "Could not update assignee"
+        assigned="$agent"
+      fi
+    fi
+    build_command
+    : > "$last_file"
+    run_code=0
+    "${cmd[@]}" < /dev/null > "$out_file" 2> "$err_file" || run_code=$?
+    cat "$err_file" >&2
+    limited=0
+    if $balance; then
+      # Inspect only provider errors. A prompt, tool output or successful answer
+      # mentioning a quota must never cause a second run.
+      if { jq -Rr 'fromjson? | objects | select(.type == "error" or .type == "turn.failed" or .status == "error" or .error != null) | [.message,.error,.response] | tostring' "$out_file"
+           if (( run_code != 0 )); then cat "$err_file"; fi
+         } | grep -Ei 'out of credits|usage limit|quota (exceeded|exhausted)|resource_exhausted|rate.limit.exceeded|insufficient_quota' >/dev/null &&
+         ! jq -Rse 'split("\n") | map(fromjson? | objects | select(.type=="turn.completed" or .status=="success")) | length>0' "$out_file" >/dev/null; then
+        limited=1
+        run_code=75
+      fi
+      curl -fsS --max-time 5 -X POST "$pool/release?pid=$$&cli=$agent&limited=$limited" >/dev/null || true
+      # Replay only a rejected start, never a turn with possible side effects.
+      if [[ "$limited" == 1 && -z "$excluded" ]] &&
+         jq -Rse 'split("\n") | map(fromjson? | objects | select(.item != null or (.num_turns // 0)>0 or .type=="turn.completed")) | length==0' "$out_file" >/dev/null; then
+        excluded="$agent"
+        if [ "$agent" = codex ]; then agent=agy; else agent=codex; fi
+        continue
+      fi
+    fi
+    break
+  done
   ended="$(date +%s%3N)"
   report_run "$((ended - started))"
 }
@@ -323,13 +403,21 @@ log "$task_key -> $agent in $run_dir on $branch (repo $workspace)"
 run_agent
 code=$run_code
 
+if [ -n "$(git ls-files -u)" ] || git rev-parse -q --verify MERGE_HEAD >/dev/null; then
+  log "Unfinished merge on $branch. Keeping the clone without staging or pushing it."
+  echo
+  echo "cadence-run: unfinished merge on $branch (conflicted files or MERGE_HEAD); the clone stays in $run_dir, nothing was pushed"
+  exit 73
+fi
 
 # Keep whatever the agent produced, success or not, on its branch in the workspace repo.
 git add -A
 if ! git diff --cached --quiet; then
   git commit --quiet -m "$task_key: $agent run (exit $code)" >&2
 fi
-if git push --quiet origin "HEAD:refs/heads/$branch" >&2; then
+# A worktree left by a crashed bot (its folder gone) still holds the branch and rejects the push.
+git -C "$workspace" worktree prune >&2 || true
+if push_err="$(git push --quiet origin "HEAD:refs/heads/$branch" 2>&1)"; then
   # n8n reads this line to set the task's branch in Cadence.
   echo
   echo "CADENCE_BRANCH=$branch"
@@ -338,7 +426,10 @@ if git push --quiet origin "HEAD:refs/heads/$branch" >&2; then
     rm -rf "$run_dir"
   fi
 else
-  log "could not push $branch to $workspace; the work stays in $run_dir"
+  printf '%s\n' "$push_err" >&2
+  # stdout as well: n8n shows its tail as the run's summary on the board.
+  echo
+  echo "cadence-run: could not push $branch to $workspace (the work stays in $run_dir): $(tail -n 2 <<< "$push_err" | tr '\n' ' ')"
   [ "$code" -eq 0 ] && code=73
 fi
 exit "$code"

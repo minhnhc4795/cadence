@@ -52,6 +52,7 @@ export interface AgentRunMeta {
  * A field the CLI does not report is absent, never 0 (Codex and agy report no cost).
  */
 export interface AgentRunUsage {
+  agentCli?: AgentCliKind;
   durationMs?: number;
   inputTokens?: number;
   /** Part of inputTokens served from the prompt cache. */
@@ -63,6 +64,8 @@ export interface AgentRunUsage {
   costUsd?: number;
   numTurns?: number;
   model?: string;
+  /** Run with the orchestrate label: the agent split the work across subagents. */
+  orchestrated?: boolean;
 }
 
 export type AgentRunOutcome = 'succeeded' | 'failed';
@@ -283,3 +286,16 @@ export type RealtimeMessage =
   | { type: 'review:recorded'; payload: TaskReview }
   | { type: 'review:updated'; payload: TaskReview }
   | { type: 'tokens:updated'; payload: ApiTokenPublic[] };
+
+export interface CapacityWindow {
+  remaining: number | null;
+  reset: number | null;
+}
+
+export type AgentCapacity = Record<'codex' | 'agy', {
+  short: CapacityWindow;
+  week: CapacityWindow;
+  active: number;
+  checkedAt: number;
+  blockedUntil: number;
+}>;
