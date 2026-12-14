@@ -291,3 +291,9 @@ agy mcp add --type http --header "Authorization: Bearer $CADENCE_TOKEN" cadence 
 In the agent worker, set `CADENCE_TOKEN` in `agent-worker/.env`. On every start the worker runs `cadence-mcp-setup`, which registers `http://cadence-dashboard:3000/mcp` as `cadence` for all three CLIs. `cadence-run` allows the MCP tools for Claude Code (`mcp__cadence`). Set `CADENCE_MCP=false` to skip the registration, or re-run it with `docker exec -u agent cadence-agent-worker cadence-mcp-setup`.
 
 The dashboard listens on `127.0.0.1` by default (`CADENCE_BIND_IP`), so from other machines `/mcp` is unreachable until you change `CADENCE_BIND_IP`.
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT), at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this work by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.
