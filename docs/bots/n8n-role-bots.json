@@ -1,0 +1,323 @@
+{
+  "name": "Cadence role bots — PROJECT_KEY",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 8 * * 1-5"
+            }
+          ]
+        }
+      },
+      "id": "schedule-po",
+      "name": "PO schedule",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        200,
+        120
+      ]
+    },
+    {
+      "parameters": {
+        "authentication": "privateKey",
+        "command": "sed 's/{{PROJECT}}/PROJECT_KEY/g' /workspace/docs/bots/prompts/_common.md /workspace/docs/bots/prompts/po.md | base64 -w0 | CADENCE_PROJECT=PROJECT_KEY cadence-run codex",
+        "cwd": "/workspace"
+      },
+      "id": "ssh-po",
+      "name": "PO bot (SSH)",
+      "type": "n8n-nodes-base.ssh",
+      "typeVersion": 1,
+      "position": [
+        480,
+        120
+      ],
+      "onError": "continueRegularOutput",
+      "credentials": {
+        "sshPrivateKey": {
+          "name": "Cadence Agent Worker"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "30 9 * * 1-5"
+            }
+          ]
+        }
+      },
+      "id": "schedule-ba",
+      "name": "BA schedule",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        200,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "authentication": "privateKey",
+        "command": "sed 's/{{PROJECT}}/PROJECT_KEY/g' /workspace/docs/bots/prompts/_common.md /workspace/docs/bots/prompts/ba.md | base64 -w0 | CADENCE_PROJECT=PROJECT_KEY cadence-run codex",
+        "cwd": "/workspace"
+      },
+      "id": "ssh-ba",
+      "name": "BA bot (SSH)",
+      "type": "n8n-nodes-base.ssh",
+      "typeVersion": 1,
+      "position": [
+        480,
+        300
+      ],
+      "onError": "continueRegularOutput",
+      "credentials": {
+        "sshPrivateKey": {
+          "name": "Cadence Agent Worker"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 10 * * 1-5"
+            }
+          ]
+        }
+      },
+      "id": "schedule-sm",
+      "name": "SM schedule",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        200,
+        480
+      ]
+    },
+    {
+      "parameters": {
+        "authentication": "privateKey",
+        "command": "sed 's/{{PROJECT}}/PROJECT_KEY/g' /workspace/docs/bots/prompts/_common.md /workspace/docs/bots/prompts/sm.md | base64 -w0 | CADENCE_PROJECT=PROJECT_KEY cadence-run codex",
+        "cwd": "/workspace"
+      },
+      "id": "ssh-sm",
+      "name": "SM bot (SSH)",
+      "type": "n8n-nodes-base.ssh",
+      "typeVersion": 1,
+      "position": [
+        480,
+        480
+      ],
+      "onError": "continueRegularOutput",
+      "credentials": {
+        "sshPrivateKey": {
+          "name": "Cadence Agent Worker"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 17 * * 1-5"
+            }
+          ]
+        }
+      },
+      "id": "schedule-bug-police",
+      "name": "Bug Police schedule",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        200,
+        660
+      ]
+    },
+    {
+      "parameters": {
+        "authentication": "privateKey",
+        "command": "sed 's/{{PROJECT}}/PROJECT_KEY/g' /workspace/docs/bots/prompts/_common.md /workspace/docs/bots/prompts/bug-police.md | base64 -w0 | CADENCE_PROJECT=PROJECT_KEY cadence-run codex",
+        "cwd": "/workspace"
+      },
+      "id": "ssh-bug-police",
+      "name": "Bug Police bot (SSH)",
+      "type": "n8n-nodes-base.ssh",
+      "typeVersion": 1,
+      "position": [
+        480,
+        660
+      ],
+      "onError": "continueRegularOutput",
+      "credentials": {
+        "sshPrivateKey": {
+          "name": "Cadence Agent Worker"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 18 * * 1-5"
+            }
+          ]
+        }
+      },
+      "id": "schedule-qc",
+      "name": "QC schedule",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        200,
+        840
+      ]
+    },
+    {
+      "parameters": {
+        "authentication": "privateKey",
+        "command": "sed 's/{{PROJECT}}/PROJECT_KEY/g' /workspace/docs/bots/prompts/_common.md /workspace/docs/bots/prompts/qc.md | base64 -w0 | CADENCE_PROJECT=PROJECT_KEY cadence-run codex",
+        "cwd": "/workspace"
+      },
+      "id": "ssh-qc",
+      "name": "QC bot (SSH)",
+      "type": "n8n-nodes-base.ssh",
+      "typeVersion": 1,
+      "position": [
+        480,
+        840
+      ],
+      "onError": "continueRegularOutput",
+      "credentials": {
+        "sshPrivateKey": {
+          "name": "Cadence Agent Worker"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "30 18 * * 1-5"
+            }
+          ]
+        }
+      },
+      "id": "schedule-tech-lead",
+      "name": "Tech Lead schedule",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        200,
+        1020
+      ]
+    },
+    {
+      "parameters": {
+        "authentication": "privateKey",
+        "command": "sed 's/{{PROJECT}}/PROJECT_KEY/g' /workspace/docs/bots/prompts/_common.md /workspace/docs/bots/prompts/tech-lead.md | base64 -w0 | CADENCE_PROJECT=PROJECT_KEY cadence-run codex",
+        "cwd": "/workspace"
+      },
+      "id": "ssh-tech-lead",
+      "name": "Tech Lead bot (SSH)",
+      "type": "n8n-nodes-base.ssh",
+      "typeVersion": 1,
+      "position": [
+        480,
+        1020
+      ],
+      "onError": "continueRegularOutput",
+      "credentials": {
+        "sshPrivateKey": {
+          "name": "Cadence Agent Worker"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "PO schedule": {
+      "main": [
+        [
+          {
+            "node": "PO bot (SSH)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "BA schedule": {
+      "main": [
+        [
+          {
+            "node": "BA bot (SSH)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "SM schedule": {
+      "main": [
+        [
+          {
+            "node": "SM bot (SSH)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Bug Police schedule": {
+      "main": [
+        [
+          {
+            "node": "Bug Police bot (SSH)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "QC schedule": {
+      "main": [
+        [
+          {
+            "node": "QC bot (SSH)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Tech Lead schedule": {
+      "main": [
+        [
+          {
+            "node": "Tech Lead bot (SSH)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "active": false
+}

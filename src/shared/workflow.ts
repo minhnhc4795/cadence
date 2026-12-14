@@ -243,6 +243,7 @@ export const LABELS: readonly LabelDef[] = [
   { id: 'gpu-required', group: 'lane', description: 'Human / GPU lane (llama-server, gold compare, TTS/Whisper)' },
   { id: 'n8n-live', group: 'lane', description: 'Human / live n8n workflow' },
   { id: 'ops', group: 'lane', description: 'Human / Docker host ops (rebuild image, restart container)' },
+  { id: 'device-test', group: 'lane', description: 'Human / real device (phone, physical screen, on-device perf, playtest)' },
 
   { id: 'feature', group: 'origin', description: 'New feature' },
   { id: 'quality', group: 'origin', description: 'Refine / TTS / RAG quality and benchmarks' },
@@ -264,6 +265,7 @@ export const MAX_LABELS = 6;
 export const MAX_LABEL_LENGTH = 24;
 
 const LABEL_MAP = new Map(LABELS.map((l) => [l.id, l]));
+const LANE_IDS = LABELS.filter((l) => l.group === 'lane').map((l) => l.id);
 
 export const labelDef = (id: string) => LABEL_MAP.get(id);
 
@@ -275,7 +277,7 @@ export function labelWarnings(labels: string[]): string[] {
   const inGroup = (g: LabelGroupId) => labels.filter((l) => LABEL_MAP.get(l)?.group === g);
   const warnings: string[] = [];
   const lanes = inGroup('lane');
-  if (lanes.length === 0) warnings.push('No execution lane label (code-only, data-only, gpu-required, n8n-live, ops).');
+  if (lanes.length === 0) warnings.push(`No execution lane label (${LANE_IDS.join(', ')}).`);
   if (lanes.length > 1) warnings.push(`More than one execution lane: ${lanes.join(', ')}.`);
   const origins = inGroup('origin');
   if (origins.length === 0) warnings.push('No origin label (feature, quality, tech-debt, …).');

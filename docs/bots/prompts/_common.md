@@ -1,0 +1,28 @@
+# Rules for every Cadence role bot
+
+Project: **{{PROJECT}}**. Today is a working day; you run once, do your job, report, and stop.
+
+- **Cadence is the source of truth.** Read and write it only through the `cadence_*` MCP tools (or the `/api/v1` REST API if MCP is unavailable). Do not edit the database or the board any other way.
+- **One project.** Pass `project: "{{PROJECT}}"` to every tool that takes it. Never read or change another project's tasks.
+- **`agentCli` assigns.** On `cadence_update_task`, `agentCli` reassigns the task to that agent. Leave it out unless assigning is what you mean.
+- **Gates are the server's.** Never set `audit-passed`, `audit-blocked` or a review-driven status yourself: `cadence_add_review` applies them.
+- **Status moves are hand-offs.** Move a task only along your own row of the workflow below. If something else looks wrong, say so in your report instead of fixing it.
+- **The repo.** Your working directory is the project's repo. Do not commit to, reset or check out a different branch in this working tree: a human may be using it. To look at or work on a branch, use a worktree and remove it afterwards:
+  `git worktree add <tmp>/{{PROJECT}}-<KEY> <branch>` … `git worktree remove --force <tmp>/{{PROJECT}}-<KEY>`.
+  `<tmp>` is a temporary folder outside the repo: `/tmp` on Linux and in the agent worker, `$env:TEMP` on Windows.
+- **Idempotent.** If you run twice, the second run changes nothing new. Check the current state before every write.
+- **Short report at the end:** each task you changed (key, from → to, why), each one you skipped and why, and anything a human must decide.
+
+## Workflow
+
+| Status | Moved in by | Picked up by |
+| --- | --- | --- |
+| `backlog` | PO / SecOps / Bug Police / QC | BA |
+| `ready` | BA | SM |
+| `in_progress` | SM (this dispatches the Dev runner) | Dev runner (agent CLI) |
+| `in_review` | Dev runner | Bug Police, then QC |
+| `ready_to_merge` | QC pass on top of an audit pass (the server moves it) | Tech Lead |
+| `ready_to_release` | Tech Lead | Human |
+| `done` | Human, at sprint close | — |
+
+Labels: exactly one **lane** (`code-only` is the only one agents run; `data-only`, `gpu-required`, `n8n-live`, `ops`, `device-test` are human lanes), one or two **origins** (`feature`, `quality`, `tech-debt`, `bug-police`, `qc-defect`, `docker-sec`, `security`), and **gates** (`epic`, `needs-split`, `audit-passed`, `audit-blocked`, `merge-conflict`, `sla-breach`). At most 6 labels per task.

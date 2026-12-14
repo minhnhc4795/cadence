@@ -2,6 +2,7 @@
 # Runs one Cadence task with an agent CLI.
 #
 #   printf %s "<prompt as base64>" | cadence-run <codex|claude-code|agy> [TASK-KEY] [BRANCH]
+#   printf %s "<prompt as base64>" | CADENCE_PROJECT=<KEY> cadence-run <cli>     # a bot, no task
 #
 # The prompt arrives base64-encoded on stdin, so no part of it is ever parsed by a shell.
 # stdout is the agent's output; the exit code is the agent's exit code.
@@ -15,6 +16,8 @@
 #
 # Repo: the workspace is the task's project repo when the project names one (Agent Repo Folder,
 # looked up in Cadence with CADENCE_TOKEN): CADENCE_REPOS_DIR/<folder>. Otherwise CADENCE_WORKSPACE.
+# A run without a task key (a scheduled role bot such as the SM) names its project instead with
+# CADENCE_PROJECT (key or id); it then runs shared in that project's repo.
 set -euo pipefail
 
 if [ -r /etc/cadence-agent.env ]; then . /etc/cadence-agent.env; fi
@@ -22,6 +25,7 @@ if [ -r /etc/cadence-agent.env ]; then . /etc/cadence-agent.env; fi
 agent="${1:-}"
 task_key="${2:-}"
 branch="${3:-}"
+project_key="${CADENCE_PROJECT:-}"
 workspace="${CADENCE_WORKSPACE:-/workspace}"
 runs_dir="${CADENCE_RUNS_DIR:-/runs}"
 isolation="${CADENCE_ISOLATION:-clone}"
@@ -29,6 +33,10 @@ lock_wait="${CADENCE_LOCK_WAIT:-3600}"
 
 if [[ -n "$task_key" && ! "$task_key" =~ ^[A-Za-z0-9_-]{1,40}$ ]]; then
   echo "cadence-run: invalid task key" >&2
+  exit 64
+fi
+if [[ -n "$project_key" && ! "$project_key" =~ ^[A-Za-z0-9_-]{1,40}$ ]]; then
+  echo "cadence-run: invalid CADENCE_PROJECT" >&2
   exit 64
 fi
 
@@ -43,28 +51,50 @@ log() { echo "cadence-run: $*" >&2; }
 
 # ---- Which repo: the task's project may name its own folder under CADENCE_REPOS_DIR ----
 repos_dir="${CADENCE_REPOS_DIR:-/repos}"
+cadence_url="${CADENCE_URL:-http://cadence-dashboard:3000}"
+
+# Points workspace at the project's repo folder, if the project names one.
+use_repo_folder() {
+  local repo_path="$1" what="$2"
+  [ -n "$repo_path" ] || return 0
+  if [[ ! "$repo_path" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9][A-Za-z0-9._-]*)*$ ]]; then
+    log "invalid repo folder '$repo_path' for $what"
+    exit 64
+  fi
+  workspace="$repos_dir/$repo_path"
+  if [ ! -d "$workspace" ]; then
+    log "repo folder $workspace does not exist (AGENT_REPOS on the host must contain '$repo_path')"
+    exit 66
+  fi
+}
+
 if [ -n "$task_key" ] && [ -n "${CADENCE_TOKEN:-}" ]; then
   # A run for a project with its own repo must never fall back to another repo, so a failed
   # lookup stops the run.
   if ! task_json="$(curl -fsS --max-time 15 -H "Authorization: Bearer $CADENCE_TOKEN" \
-        "${CADENCE_URL:-http://cadence-dashboard:3000}/api/v1/tasks/$task_key")"; then
-    log "could not look up $task_key in Cadence at ${CADENCE_URL:-http://cadence-dashboard:3000}"
+        "$cadence_url/api/v1/tasks/$task_key")"; then
+    log "could not look up $task_key in Cadence at $cadence_url"
     exit 69
   fi
-  repo_path="$(jq -r '.project.repoPath // ""' <<< "$task_json")"
-  if [ -n "$repo_path" ]; then
-    if [[ ! "$repo_path" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9][A-Za-z0-9._-]*)*$ ]]; then
-      log "invalid repo folder '$repo_path' for $task_key"
-      exit 64
-    fi
-    workspace="$repos_dir/$repo_path"
-    if [ ! -d "$workspace" ]; then
-      log "repo folder $workspace does not exist (AGENT_REPOS on the host must contain '$repo_path')"
-      exit 66
-    fi
-  fi
+  use_repo_folder "$(jq -r '.project.repoPath // ""' <<< "$task_json")" "$task_key"
 elif [ -n "$task_key" ]; then
   log "CADENCE_TOKEN is not set: project repo folders are ignored, using $workspace"
+elif [ -n "$project_key" ]; then
+  # A bot names its project explicitly, so it must never run in the wrong repo either.
+  if [ -z "${CADENCE_TOKEN:-}" ]; then
+    log "CADENCE_PROJECT=$project_key needs CADENCE_TOKEN to look up the project's repo"
+    exit 69
+  fi
+  if ! projects_json="$(curl -fsS --max-time 15 -H "Authorization: Bearer $CADENCE_TOKEN" "$cadence_url/api/v1/projects")"; then
+    log "could not list projects in Cadence at $cadence_url"
+    exit 69
+  fi
+  if ! project_json="$(jq -ce --arg p "$project_key" \
+        '[.projects[] | select(.key == ($p | ascii_upcase) or .id == $p)] | first // empty' <<< "$projects_json")"; then
+    log "project $project_key not found in Cadence"
+    exit 69
+  fi
+  use_repo_folder "$(jq -r '.repoPath // ""' <<< "$project_json")" "project $project_key"
 fi
 
 # ---- Toolchains (SSH sessions do not inherit the image's ENV) ----
@@ -245,12 +275,14 @@ fi
 # ---- shared: one run at a time in the workspace itself ----
 if [ "$isolation" != "clone" ]; then
   cd "$workspace"
-  exec 9>"/tmp/cadence-run.lock"
+  # One shared run per repo at a time; runs in different repos do not wait for each other.
+  exec 9>"/tmp/cadence-run-$(printf %s "$workspace" | md5sum | cut -c1-12).lock"
   if ! flock -w "$lock_wait" 9; then
-    echo "cadence-run: another task held the workspace for ${lock_wait}s" >&2
+    echo "cadence-run: another run held $workspace for ${lock_wait}s" >&2
     exit 75
   fi
-  echo "cadence-run: ${task_key:-task} -> $agent in $workspace (shared)" >&2
+  run_label="${task_key:-${project_key:+$project_key bot}}"
+  echo "cadence-run: ${run_label:-task} -> $agent in $workspace (shared)" >&2
   run_agent
   exit "$run_code"
 fi

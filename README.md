@@ -17,6 +17,8 @@ supabase/docker-compose.yml          docker-compose.yml
 └──────────────────────────────┘
 ```
 
+**Docs:** [docs/agent-setup.md](docs/agent-setup.md) is a step-by-step setup runbook with a check per step, written so a coding agent can run it. [docs/bots.md](docs/bots.md) explains how to create the role bots (PO, BA, SM, Bug Police, QC, Tech Lead) for a project, either as platform bots or as n8n runner bots.
+
 ## 1. Start Supabase
 
 Install Docker with the Compose plugin and Node.js (only to generate keys). Then run:
@@ -111,7 +113,7 @@ A task moves through seven statuses, one per hand-off. The list, its owners and 
 
 Labels are lowercase, at most 24 characters, at most 6 per task:
 
-- **Execution lane**, exactly one: `code-only` (auto-dispatch), `data-only`, `gpu-required`, `n8n-live`, `ops` (human lanes).
+- **Execution lane**, exactly one: `code-only` (auto-dispatch), `data-only`, `gpu-required`, `n8n-live`, `ops`, `device-test` (human lanes). `device-test` is work that needs a real device: a phone, a physical screen, on-device performance or a playtest.
 - **Origin**, one or two: `feature`, `quality`, `tech-debt`, `bug-police`, `qc-defect`, `docker-sec`, `security`.
 - **Gate / blocker / SLA**, added and removed as the task moves: `epic`, `needs-split`, `audit-passed`, `audit-blocked`, `merge-conflict`, `sla-breach`.
 
@@ -181,7 +183,7 @@ The workflow from **Agent & n8n Pipelines** starts with a **Webhook** trigger at
 - is assigned to an agent CLI while already in such a status, or
 - is queued with **Queue for n8n** or created with *Queue immediately*.
 
-Cadence marks the task `queued` and posts `{ event: "task.dispatch", taskKey, agentCli, projectKey, status, ... }`, signed with `X-Signature-256` when `N8N_WEBHOOK_SECRET` is set. n8n answers at once, claims that task by key and runs it over SSH. If n8n cannot be reached, the task is marked `failed` and the activity feed says why; move it again to retry. Updates from n8n itself never dispatch. A status move does not dispatch a task in a human lane (`data-only`, `gpu-required`, `n8n-live`, `ops`) or labelled `epic` or `needs-split`; **Queue for n8n** still does.
+Cadence marks the task `queued` and posts `{ event: "task.dispatch", taskKey, agentCli, projectKey, status, ... }`, signed with `X-Signature-256` when `N8N_WEBHOOK_SECRET` is set. n8n answers at once, claims that task by key and runs it over SSH. If n8n cannot be reached, the task is marked `failed` and the activity feed says why; move it again to retry. Updates from n8n itself never dispatch. A status move does not dispatch a task in a human lane (`data-only`, `gpu-required`, `n8n-live`, `ops`, `device-test`) or labelled `epic` or `needs-split`; **Queue for n8n** still does.
 
 ## Agent worker (n8n over SSH)
 
@@ -220,7 +222,7 @@ n8n ──claim──► cadence-dashboard
 
 3. In n8n, create an **SSH Private Key** credential named `Cadence Agent Worker`: host `cadence-agent-worker`, port `2222`, user `agent`, and the contents of `config/n8n_ed25519` as the private key. Create a **Header Auth** credential named `Cadence API Token` with name `Authorization` and value `Bearer <Agent API Token>` (n8n blocks `{{ $env }}` in expressions). Then import the workflow downloaded from **Agent & n8n Pipelines**.
 
-The SSH node reports the exit code to Cadence: `0` marks the task `complete` (In Review), anything else marks it `failed`. Tasks run in parallel, with the same CLI or different ones: by default (`CADENCE_ISOLATION=clone`) `cadence-run` gives each task its own clone of the workspace repo on the `agent_runs` volume, on the task's branch or `agent/<TASK-KEY>`, starting from the workspace's current `HEAD` (so commit what the agents should see). When the agent exits, `cadence-run` commits what changed and pushes the branch back to the workspace repo, prints `CADENCE_BRANCH=<branch>` (n8n stores it on the task), and removes the clone. A failed run keeps its clone, and the next run of that task continues in it. The same task never runs twice at once. Set `CADENCE_ISOLATION=shared` to run in `/workspace` itself, one task at a time; runs without a task key and workspaces that are not git repos always do that. To change the CLI flags, set `CODEX_ARGS`, `CLAUDE_ARGS` and `AGY_ARGS`. `agy` runs with `--dangerously-skip-permissions` by default, because in headless mode it otherwise denies every tool that needs approval. To test the worker by hand:
+The SSH node reports the exit code to Cadence: `0` marks the task `complete` (In Review), anything else marks it `failed`. Tasks run in parallel, with the same CLI or different ones: by default (`CADENCE_ISOLATION=clone`) `cadence-run` gives each task its own clone of the workspace repo on the `agent_runs` volume, on the task's branch or `agent/<TASK-KEY>`, starting from the workspace's current `HEAD` (so commit what the agents should see). When the agent exits, `cadence-run` commits what changed and pushes the branch back to the workspace repo, prints `CADENCE_BRANCH=<branch>` (n8n stores it on the task), and removes the clone. A failed run keeps its clone, and the next run of that task continues in it. The same task never runs twice at once. Set `CADENCE_ISOLATION=shared` to run in `/workspace` itself, one task at a time; runs without a task key and workspaces that are not git repos always do that. To change the CLI flags, set `CODEX_ARGS`, `CLAUDE_ARGS` and `AGY_ARGS`. `agy` runs with `--dangerously-skip-permissions` by default, because in headless mode it otherwise denies every tool that needs approval. A run without a task key (a role bot) can name its project with `CADENCE_PROJECT=<KEY>`, and then runs in that project's repo; see [docs/bots.md](docs/bots.md). To test the worker by hand:
 
 ```sh
 ssh -i config/n8n_ed25519 -p 2222 agent@localhost
