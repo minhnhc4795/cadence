@@ -147,7 +147,8 @@ orch_codex_model="${CADENCE_ORCHESTRATE_CODEX_MODEL:-gpt-6.3-astra}"
 orch_codex_effort="${CADENCE_ORCHESTRATE_CODEX_EFFORT:-medium}"
 orch_codex_sub="${CADENCE_ORCHESTRATE_CODEX_SUBAGENT_MODEL:-gpt-6-luna}"
 orch_agy_model="${CADENCE_ORCHESTRATE_AGY_MODEL:-gemini-4-neon-high}"
-orch_agy_sub="${CADENCE_ORCHESTRATE_AGY_SUBAGENT_MODEL:-gemini-4-hydrogen-high}"
+# agy picks a subagent model by tier only: inherit, flash_lite, flash or pro.
+orch_agy_sub="${CADENCE_ORCHESTRATE_AGY_SUBAGENT_MODEL:-flash}"
 # Sets $stripped to the arguments without -m/--model and its value.
 strip_model_args() {
   local skip=false arg
