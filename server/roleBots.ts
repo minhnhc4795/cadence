@@ -73,7 +73,7 @@ export function createRoleBots(store: Pick<WorkspaceStore, 'findProject' | 'list
     // Freeing a WIP slot can unblock a ready ticket without changing its status.
     if (before?.status === 'in_progress' && before.sprintId && role !== 'sm') {
       void store.listTasks(task.projectId).then(tasks => {
-        if (tasks.some(t => t.sprintId === before.sprintId && t.status === 'ready')) wake(task.projectId, 'sm');
+        if (tasks.some(t => (t.sprintId === before.sprintId || t.sprintId === null) && t.status === 'ready')) wake(task.projectId, 'sm');
       }).catch(() => console.error('Cannot check ready tasks', task.projectId));
     }
   }
