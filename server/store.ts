@@ -6,6 +6,7 @@ import type {
   AgentRun,
   AgentRunMeta,
   ApiTokenPublic,
+  BotRole,
   EpicState,
   FindingSeverity,
   FindingState,
@@ -300,6 +301,7 @@ const toAgentRun = (r: Row): AgentRun => {
     finishedAt: r.finished_at,
   };
   const optional: Partial<AgentRun> = {
+    botRole: r.bot_role ?? undefined,
     exitCode: optNumber(r.exit_code),
     workflowRunId: r.workflow_run_id ?? undefined,
     branch: r.branch ?? undefined,
@@ -326,6 +328,7 @@ const fromAgentRun = (a: AgentRun): Row => ({
   project_id: a.projectId,
   task_id: a.taskId,
   task_key: a.taskKey,
+  bot_role: a.botRole ?? null,
   agent_cli: a.agentCli,
   outcome: a.outcome,
   exit_code: a.exitCode ?? null,
@@ -847,7 +850,7 @@ export class WorkspaceStore {
     return rows[0] ? toAgentRun(rows[0]) : run;
   }
 
-  public async listAgentRuns(options: { projectId?: string; taskRef?: string; limit?: number } = {}): Promise<AgentRun[]> {
+  public async listAgentRuns(options: { projectId?: string; taskRef?: string; botRole?: BotRole; kind?: 'task' | 'bot'; limit?: number } = {}): Promise<AgentRun[]> {
     let query = this.db
       .from('agent_runs')
       .select('*')
@@ -857,6 +860,13 @@ export class WorkspaceStore {
     if (options.taskRef) {
       if (!REF_PATTERN.test(options.taskRef)) return [];
       query = query.or(`task_id.eq.${options.taskRef.toLowerCase()},task_key.eq.${options.taskRef.toUpperCase()}`);
+    }
+    if (options.botRole) {
+      query = query.eq('bot_role', options.botRole);
+    } else if (options.kind === 'bot') {
+      query = query.not('bot_role', 'is', null);
+    } else if (options.kind === 'task') {
+      query = query.is('bot_role', null);
     }
     return must(await query, 'List agent runs').map(toAgentRun);
   }

@@ -1,4 +1,4 @@
-import type { EpicState, Task, TaskStatus } from './types.ts';
+import type { BotRole, EpicState, Task, TaskStatus } from './types.ts';
 
 /**
  * The delivery workflow: seven statuses, one per hand-off between the automations
@@ -79,6 +79,26 @@ export const STATUS_LABELS = Object.fromEntries(TASK_STATUSES.map((s) => [s.id, 
 >;
 
 export const DEFAULT_TASK_STATUS: TaskStatus = 'backlog';
+
+export const BOT_ROLES: readonly { id: BotRole; label: string }[] = [
+  { id: 'po', label: 'PO' },
+  { id: 'ba', label: 'BA' },
+  { id: 'sm', label: 'SM' },
+  { id: 'bug-police', label: 'Bug Police' },
+  { id: 'qc', label: 'QC' },
+  { id: 'tech-lead', label: 'Tech Lead' },
+];
+
+export const BOT_ROLE_IDS = BOT_ROLES.map((r) => r.id) as [BotRole, ...BotRole[]];
+
+export const BOT_ROLE_LABELS = Object.fromEntries(BOT_ROLES.map((r) => [r.id, r.label])) as Record<
+  BotRole,
+  string
+>;
+
+export function isBotRole(value: unknown): value is BotRole {
+  return typeof value === 'string' && (BOT_ROLE_IDS as string[]).includes(value);
+}
 
 export function isTaskStatus(value: unknown): value is TaskStatus {
   return typeof value === 'string' && (TASK_STATUS_IDS as string[]).includes(value);

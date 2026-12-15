@@ -13,6 +13,7 @@ export type TaskType = 'story' | 'bug' | 'task' | 'chore' | 'epic';
 /** An epic's lifecycle (instead of the seven delivery statuses). Rules live in ./workflow.ts. */
 export type EpicState = 'idea' | 'proposed' | 'active' | 'done' | 'rejected';
 export type AgentCliKind = 'codex' | 'claude-code' | 'agy';
+export type BotRole = 'po' | 'ba' | 'sm' | 'bug-police' | 'qc' | 'tech-lead';
 export type AssigneeKind = 'human' | 'agent';
 export type PipelineState = 'idle' | 'queued' | 'claimed' | 'running' | 'completed' | 'failed';
 export type SprintStatus = 'planned' | 'active' | 'completed';
@@ -102,6 +103,7 @@ export interface AgentRun extends AgentRunUsage {
   projectId: string;
   taskId: string | null;
   taskKey: string;
+  botRole?: BotRole;
   agentCli: AgentCliKind;
   outcome: AgentRunOutcome;
   exitCode?: number;

@@ -3,7 +3,8 @@ import { CheckCircle2, Download, XCircle } from 'lucide-react';
 import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis, type TooltipContentProps } from 'recharts';
 import type { NameType, ValueType } from 'recharts/types/component/DefaultTooltipContent';
 import { workspaceApi } from '../lib/api.ts';
-import type { AgentCapacity, AgentCliKind, AgentRun, Task } from '../shared/types.ts';
+import type { AgentCapacity, AgentCliKind, AgentRun, BotRole, Task } from '../shared/types.ts';
+import { BOT_ROLE_LABELS } from '../shared/workflow.ts';
 import {
   AGENT_CLIS,
   AGENT_CLI_COLORS,
@@ -26,6 +27,13 @@ interface AgentUsageViewProps {
   darkMode: boolean;
   onSelectTask: (taskId: string) => void;
 }
+
+const SCOPES = [
+  { id: 'all', label: 'All' },
+  { id: 'task', label: 'Dev tasks' },
+  { id: 'bot', label: 'Role bots' },
+] as const;
+type RunScope = (typeof SCOPES)[number]['id'];
 
 const RANGES = [
   { id: 7, label: '7 days' },
@@ -121,6 +129,7 @@ function CapacityPanel() {
 
 export function AgentUsageView({ runs, tasks, darkMode, onSelectTask }: AgentUsageViewProps) {
   const [rangeDays, setRangeDays] = useState<RangeDays>(30);
+  const [scope, setScope] = useState<RunScope>('all');
   const mode = darkMode ? 'dark' : 'light';
   const surface = darkMode ? '#0f172a' : '#ffffff';
   const gridStroke = darkMode ? '#1e293b' : '#e2e8f0';
@@ -133,13 +142,19 @@ export function AgentUsageView({ runs, tasks, darkMode, onSelectTask }: AgentUsa
     return runs.filter((r) => Date.parse(r.finishedAt) >= since);
   }, [runs, rangeDays]);
 
-  const totals = useMemo(() => totalsOf(inRange), [inRange]);
+  const filteredRuns = useMemo(() => {
+    if (scope === 'task') return inRange.filter((r) => !r.botRole);
+    if (scope === 'bot') return inRange.filter((r) => Boolean(r.botRole));
+    return inRange;
+  }, [inRange, scope]);
+
+  const totals = useMemo(() => totalsOf(filteredRuns), [filteredRuns]);
 
   const byCli = useMemo(() => {
     const map = new Map<AgentCliKind, UsageTotals>(AGENT_CLIS.map((c) => [c, emptyTotals()]));
-    for (const run of inRange) addRun(map.get(run.agentCli)!, run);
+    for (const run of filteredRuns) addRun(map.get(run.agentCli)!, run);
     return map;
-  }, [inRange]);
+  }, [filteredRuns]);
 
   // One row per calendar day of the range, zero-filled so the time axis stays continuous.
   const dayRows = useMemo<DayRow[]>(() => {
@@ -150,21 +165,37 @@ export function AgentUsageView({ runs, tasks, darkMode, onSelectTask }: AgentUsa
       const day = localDay(date.toISOString());
       rows.set(day, { day, label: fmt.format(date), runs: 0, codex: 0, 'claude-code': 0, agy: 0 });
     }
-    for (const run of inRange) {
+    for (const run of filteredRuns) {
       const row = rows.get(localDay(run.finishedAt));
       if (!row) continue;
       row.runs += 1;
       row[run.agentCli] += run.totalTokens ?? 0;
     }
     return [...rows.values()];
-  }, [inRange, rangeDays]);
+  }, [filteredRuns, rangeDays]);
+
+  const byBot = useMemo(() => {
+    const map = new Map<BotRole, { role: BotRole; totals: UsageTotals; last: AgentRun }>();
+    for (const run of filteredRuns) {
+      if (!run.botRole) continue;
+      let entry = map.get(run.botRole);
+      // filteredRuns is newest first, so the first run seen is the bot's latest.
+      if (!entry) {
+        entry = { role: run.botRole, totals: emptyTotals(), last: run };
+        map.set(run.botRole, entry);
+      }
+      addRun(entry.totals, run);
+    }
+    return [...map.values()].sort((a, b) => b.totals.totalTokens - a.totals.totalTokens || b.totals.runs - a.totals.runs);
+  }, [filteredRuns]);
 
   const byTask = useMemo(() => {
     const map = new Map<string, { key: string; taskId: string | null; totals: UsageTotals; last: AgentRun }>();
-    for (const run of inRange) {
+    for (const run of filteredRuns) {
+      if (run.botRole) continue;
       const id = run.taskId ?? run.taskKey;
       let entry = map.get(id);
-      // inRange is newest first, so the first run seen is the task's latest.
+      // filteredRuns is newest first, so the first run seen is the task's latest.
       if (!entry) {
         entry = { key: run.taskKey, taskId: run.taskId, totals: emptyTotals(), last: run };
         map.set(id, entry);
@@ -172,13 +203,15 @@ export function AgentUsageView({ runs, tasks, darkMode, onSelectTask }: AgentUsa
       addRun(entry.totals, run);
     }
     return [...map.values()].sort((a, b) => b.totals.totalTokens - a.totals.totalTokens || b.totals.runs - a.totals.runs);
-  }, [inRange]);
+  }, [filteredRuns]);
 
   const successRate = totals.runs > 0 ? Math.round((totals.succeeded / totals.runs) * 100) : 0;
 
   function handleExportCsv() {
     const header = [
       'Finished at',
+      'Source',
+      'Bot role',
       'Task',
       'Agent CLI',
       'Outcome',
@@ -199,9 +232,11 @@ export function AgentUsageView({ runs, tasks, darkMode, onSelectTask }: AgentUsa
       const s = v === undefined || v === null ? '' : String(v);
       return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
     };
-    const rows = inRange.map((r) =>
+    const rows = filteredRuns.map((r) =>
       [
         r.finishedAt,
+        r.botRole ? 'bot' : 'task',
+        r.botRole ?? '',
         r.taskKey,
         r.agentCli,
         r.outcome,
@@ -223,7 +258,7 @@ export function AgentUsageView({ runs, tasks, darkMode, onSelectTask }: AgentUsa
     const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8;' }));
     const link = document.createElement('a');
     link.href = url;
-    link.download = `cadence-agent-runs-${rangeDays}d.csv`;
+    link.download = `cadence-agent-runs-${scope}-${rangeDays}d.csv`;
     link.click();
     URL.revokeObjectURL(url);
   }
@@ -261,10 +296,32 @@ export function AgentUsageView({ runs, tasks, darkMode, onSelectTask }: AgentUsa
         <div>
           <h1 className="text-2xl font-bold tracking-tight text-slate-900 dark:text-slate-100">Agent Usage</h1>
           <p className="mt-1 text-sm text-slate-600 dark:text-slate-400">
-            Tokens, run time and outcome of every agent CLI run, as cadence-run reports them through n8n.
+            Tokens, run time and outcome of every Dev task run and role bot run reported by cadence-run.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-3">
+          <div
+            role="radiogroup"
+            aria-label="Run source"
+            className="inline-flex rounded-lg border border-slate-300 bg-white p-0.5 dark:border-slate-700 dark:bg-slate-900"
+          >
+            {SCOPES.map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                role="radio"
+                aria-checked={scope === item.id}
+                onClick={() => setScope(item.id)}
+                className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+                  scope === item.id
+                    ? 'bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900'
+                    : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
+                }`}
+              >
+                {item.label}
+              </button>
+            ))}
+          </div>
           <div
             role="radiogroup"
             aria-label="Time range"
@@ -290,7 +347,7 @@ export function AgentUsageView({ runs, tasks, darkMode, onSelectTask }: AgentUsa
           <button
             type="button"
             onClick={handleExportCsv}
-            disabled={inRange.length === 0}
+            disabled={filteredRuns.length === 0}
             className="inline-flex items-center gap-2 whitespace-nowrap rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-medium text-slate-800 transition-colors hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 dark:hover:bg-slate-800"
           >
             <Download className="h-3.5 w-3.5" aria-hidden="true" />
@@ -464,7 +521,76 @@ export function AgentUsageView({ runs, tasks, darkMode, onSelectTask }: AgentUsa
         </div>
       </section>
 
+      {/* Per-bot usage */}
+      {scope !== 'task' && (
+        <section className="overflow-hidden rounded-lg border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
+          <div className="border-b border-slate-200 px-5 py-4 dark:border-slate-800">
+            <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">Usage by role bot</h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Scheduled and event-driven runs of PO, BA, SM, Bug Police, QC and Tech Lead
+            </p>
+          </div>
+          {byBot.length === 0 ? (
+            <p className="px-5 py-6 text-xs text-slate-500 dark:text-slate-400">No role bot runs in this range.</p>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-sm">
+                <thead>
+                  <tr className="border-b border-slate-200 bg-slate-50/70 text-xs font-medium text-slate-500 dark:border-slate-800 dark:bg-slate-950/40 dark:text-slate-400">
+                    <th className="px-5 py-3">Bot</th>
+                    <th className="px-5 py-3">Last run</th>
+                    <th className="px-5 py-3 text-right">Runs</th>
+                    <th className="px-5 py-3 text-right">Avg run time</th>
+                    <th className="px-5 py-3 text-right">Agent time</th>
+                    <th className="px-5 py-3 text-right">Tokens</th>
+                    <th className="px-5 py-3 text-right">Cost</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
+                  {byBot.map((entry) => (
+                    <tr key={entry.role}>
+                      <td className="px-5 py-3">
+                        <div className="text-sm font-medium text-slate-900 dark:text-slate-100">
+                          {BOT_ROLE_LABELS[entry.role]}
+                        </div>
+                        <div className="font-mono text-xs text-slate-500 dark:text-slate-400">bot:{entry.role}</div>
+                      </td>
+                      <td className="px-5 py-3">
+                        <div className="flex flex-col gap-0.5">
+                          <OutcomeBadge outcome={entry.last.outcome} />
+                          <span className="inline-flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400">
+                            <CliSwatch cli={entry.last.agentCli} darkMode={darkMode} />
+                            {AGENT_CLI_LABELS[entry.last.agentCli]} · {new Date(entry.last.finishedAt).toLocaleString()}
+                          </span>
+                        </div>
+                      </td>
+                      <td className="px-5 py-3 text-right font-mono text-xs tabular-nums text-slate-700 dark:text-slate-300">
+                        {entry.totals.runs}
+                        {entry.totals.failed > 0 ? ` (${entry.totals.failed} failed)` : ''}
+                      </td>
+                      <td className="px-5 py-3 text-right font-mono text-xs tabular-nums text-slate-700 dark:text-slate-300">
+                        {entry.totals.timedRuns > 0 ? formatDuration(entry.totals.durationMs / entry.totals.timedRuns) : '—'}
+                      </td>
+                      <td className="px-5 py-3 text-right font-mono text-xs tabular-nums text-slate-700 dark:text-slate-300">
+                        {entry.totals.timedRuns > 0 ? formatDuration(entry.totals.durationMs) : '—'}
+                      </td>
+                      <td className="px-5 py-3 text-right font-mono text-xs font-semibold tabular-nums text-slate-900 dark:text-slate-100">
+                        {tokensCell(entry.totals)}
+                      </td>
+                      <td className="px-5 py-3 text-right font-mono text-xs tabular-nums text-slate-700 dark:text-slate-300">
+                        {costCell(entry.totals)}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
+      )}
+
       {/* Per-task usage */}
+      {scope !== 'bot' && (
       <section className="overflow-hidden rounded-lg border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
         <div className="border-b border-slate-200 px-5 py-4 dark:border-slate-800">
           <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">Usage by task</h2>
@@ -532,6 +658,7 @@ export function AgentUsageView({ runs, tasks, darkMode, onSelectTask }: AgentUsa
           </div>
         )}
       </section>
+      )}
 
       {/* Recent runs */}
       <section className="overflow-hidden rounded-lg border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
@@ -539,7 +666,7 @@ export function AgentUsageView({ runs, tasks, darkMode, onSelectTask }: AgentUsa
           <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">Recent runs</h2>
           <p className="text-xs text-slate-500 dark:text-slate-400">The latest 20 runs, updated live</p>
         </div>
-        {inRange.length === 0 ? (
+        {filteredRuns.length === 0 ? (
           <p className="px-5 py-6 text-xs text-slate-500 dark:text-slate-400">No agent runs in this range.</p>
         ) : (
           <div className="overflow-x-auto">
@@ -547,7 +674,7 @@ export function AgentUsageView({ runs, tasks, darkMode, onSelectTask }: AgentUsa
               <thead>
                 <tr className="border-b border-slate-200 bg-slate-50/70 text-xs font-medium text-slate-500 dark:border-slate-800 dark:bg-slate-950/40 dark:text-slate-400">
                   <th className="px-5 py-3">Finished</th>
-                  <th className="px-5 py-3">Task</th>
+                  <th className="px-5 py-3">Task / Bot</th>
                   <th className="px-5 py-3">Agent CLI</th>
                   <th className="px-5 py-3">Outcome</th>
                   <th className="px-5 py-3 text-right">Run time</th>
@@ -557,12 +684,33 @@ export function AgentUsageView({ runs, tasks, darkMode, onSelectTask }: AgentUsa
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 text-xs dark:divide-slate-800/80">
-                {inRange.slice(0, 20).map((run) => (
+                {filteredRuns.slice(0, 20).map((run) => {
+                  const task = run.taskId ? taskById.get(run.taskId) : undefined;
+                  return (
                   <tr key={run.id}>
                     <td className="whitespace-nowrap px-5 py-2.5 text-slate-600 dark:text-slate-400">
                       {new Date(run.finishedAt).toLocaleString()}
                     </td>
-                    <td className="px-5 py-2.5 font-mono font-semibold text-slate-900 dark:text-slate-100">{run.taskKey}</td>
+                    <td className="px-5 py-2.5 font-mono font-semibold text-slate-900 dark:text-slate-100">
+                      {run.botRole ? (
+                        <span className="inline-flex items-center gap-1.5 font-sans">
+                          <span className="rounded border border-sky-200 bg-sky-50 px-1.5 py-0.5 text-[10px] font-medium text-sky-800 dark:border-sky-900 dark:bg-sky-950/50 dark:text-sky-300">
+                            Bot
+                          </span>
+                          <span>{BOT_ROLE_LABELS[run.botRole]}</span>
+                        </span>
+                      ) : task ? (
+                        <button
+                          type="button"
+                          onClick={() => onSelectTask(task.id)}
+                          className="hover:underline"
+                        >
+                          {run.taskKey}
+                        </button>
+                      ) : (
+                        run.taskKey
+                      )}
+                    </td>
                     <td className="whitespace-nowrap px-5 py-2.5 text-slate-700 dark:text-slate-300">
                       <span className="inline-flex items-center gap-1.5">
                         <CliSwatch cli={run.agentCli} darkMode={darkMode} />
@@ -596,7 +744,8 @@ export function AgentUsageView({ runs, tasks, darkMode, onSelectTask }: AgentUsa
                       {run.branch ?? '—'}
                     </td>
                   </tr>
-                ))}
+                  );
+                })}
               </tbody>
             </table>
           </div>

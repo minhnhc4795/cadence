@@ -2,6 +2,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import type { TeamMember } from '../src/shared/types.ts';
 import {
+  BOT_ROLE_IDS,
   EPIC_STATES,
   EPIC_STATE_IDS,
   LABEL_GROUPS,
@@ -480,10 +481,12 @@ export function createCadenceMcpServer(ctx: CadenceMcpContext): McpServer {
     {
       title: 'List agent runs',
       description:
-        'Usage telemetry of agent CLI runs, newest first, with totals: tokens, duration, outcome, and cost where the CLI reports it (Claude Code only).',
+        'Usage telemetry of Dev task runs and role bot runs, newest first, with totals: tokens, duration, outcome, and cost where the CLI reports it (Claude Code only).',
       inputSchema: {
         project: projectRef.optional(),
         task: z.string().max(64).optional().describe('Task key or id'),
+        botRole: z.enum(BOT_ROLE_IDS).optional().describe('Filter to a specific role bot'),
+        kind: z.enum(['task', 'bot']).optional().describe('Filter to Dev task runs or role bot runs'),
         agentCli: agentCli.optional(),
         limit: z.number().int().min(1).max(2000).optional(),
       },

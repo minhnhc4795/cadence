@@ -27,7 +27,7 @@
     {
       "parameters": {
         "authentication": "privateKey",
-        "command": "sed 's/{{PROJECT}}/PROJECT_KEY/g' /workspace/docs/bots/prompts/_common.md /workspace/docs/bots/prompts/po.md | base64 -w0 | CADENCE_PROJECT=PROJECT_KEY CADENCE_WEB=true cadence-run codex",
+        "command": "sed 's/{{PROJECT}}/PROJECT_KEY/g' /workspace/docs/bots/prompts/_common.md /workspace/docs/bots/prompts/po.md | base64 -w0 | CADENCE_PROJECT=PROJECT_KEY CADENCE_BOT=po CADENCE_WEB=true cadence-run codex",
         "cwd": "/workspace"
       },
       "id": "ssh-po",
@@ -71,7 +71,7 @@
     {
       "parameters": {
         "authentication": "privateKey",
-        "command": "sed 's/{{PROJECT}}/PROJECT_KEY/g' /workspace/docs/bots/prompts/_common.md /workspace/docs/bots/prompts/ba.md | base64 -w0 | CADENCE_PROJECT=PROJECT_KEY CADENCE_WEB=true cadence-run codex",
+        "command": "sed 's/{{PROJECT}}/PROJECT_KEY/g' /workspace/docs/bots/prompts/_common.md /workspace/docs/bots/prompts/ba.md | base64 -w0 | CADENCE_PROJECT=PROJECT_KEY CADENCE_BOT=ba CADENCE_WEB=true cadence-run codex",
         "cwd": "/workspace"
       },
       "id": "ssh-ba",
@@ -115,7 +115,7 @@
     {
       "parameters": {
         "authentication": "privateKey",
-        "command": "sed 's/{{PROJECT}}/PROJECT_KEY/g' /workspace/docs/bots/prompts/_common.md /workspace/docs/bots/prompts/sm.md | base64 -w0 | CADENCE_PROJECT=PROJECT_KEY cadence-run codex",
+        "command": "sed 's/{{PROJECT}}/PROJECT_KEY/g' /workspace/docs/bots/prompts/_common.md /workspace/docs/bots/prompts/sm.md | base64 -w0 | CADENCE_PROJECT=PROJECT_KEY CADENCE_BOT=sm cadence-run codex",
         "cwd": "/workspace"
       },
       "id": "ssh-sm",
@@ -159,7 +159,7 @@
     {
       "parameters": {
         "authentication": "privateKey",
-        "command": "sed 's/{{PROJECT}}/PROJECT_KEY/g' /workspace/docs/bots/prompts/_common.md /workspace/docs/bots/prompts/bug-police.md | base64 -w0 | CADENCE_PROJECT=PROJECT_KEY cadence-run codex",
+        "command": "sed 's/{{PROJECT}}/PROJECT_KEY/g' /workspace/docs/bots/prompts/_common.md /workspace/docs/bots/prompts/bug-police.md | base64 -w0 | CADENCE_PROJECT=PROJECT_KEY CADENCE_BOT=bug-police cadence-run codex",
         "cwd": "/workspace"
       },
       "id": "ssh-bug-police",
@@ -203,7 +203,7 @@
     {
       "parameters": {
         "authentication": "privateKey",
-        "command": "sed 's/{{PROJECT}}/PROJECT_KEY/g' /workspace/docs/bots/prompts/_common.md /workspace/docs/bots/prompts/qc.md | base64 -w0 | CADENCE_PROJECT=PROJECT_KEY cadence-run codex",
+        "command": "sed 's/{{PROJECT}}/PROJECT_KEY/g' /workspace/docs/bots/prompts/_common.md /workspace/docs/bots/prompts/qc.md | base64 -w0 | CADENCE_PROJECT=PROJECT_KEY CADENCE_BOT=qc cadence-run codex",
         "cwd": "/workspace"
       },
       "id": "ssh-qc",
@@ -247,7 +247,7 @@
     {
       "parameters": {
         "authentication": "privateKey",
-        "command": "sed 's/{{PROJECT}}/PROJECT_KEY/g' /workspace/docs/bots/prompts/_common.md /workspace/docs/bots/prompts/tech-lead.md | base64 -w0 | CADENCE_PROJECT=PROJECT_KEY cadence-run codex",
+        "command": "sed 's/{{PROJECT}}/PROJECT_KEY/g' /workspace/docs/bots/prompts/_common.md /workspace/docs/bots/prompts/tech-lead.md | base64 -w0 | CADENCE_PROJECT=PROJECT_KEY CADENCE_BOT=tech-lead cadence-run codex",
         "cwd": "/workspace"
       },
       "id": "ssh-tech-lead",

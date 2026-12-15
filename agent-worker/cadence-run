@@ -374,18 +374,66 @@ report_run() {
   fi
   printf '%s\n' "$text"
   echo
-  printf 'CADENCE_USAGE=%s\n' "$(jq -c --argjson d "$duration_ms" --arg a "$agent" --arg m "$model" --argjson o "$orchestrate" \
+  last_usage_json="$(jq -c --argjson d "$duration_ms" --arg a "$agent" --arg m "$model" --argjson o "$orchestrate" \
     '. + {agentCli: $a, durationMs: $d} + (if $m != "" then {model: $m} else {} end) + (if $o then {orchestrated: true} else {} end) | with_entries(select(.value != null))' \
     <<< "$usage" 2> /dev/null || printf '{"agentCli":"%s","durationMs":%s}' "$agent" "$duration_ms")"
+  printf 'CADENCE_USAGE=%s\n' "$last_usage_json"
+}
+
+detect_bot_role() {
+  local bot="${CADENCE_BOT:-}"
+  if [[ "$bot" =~ ^(po|ba|sm|bug-police|qc|tech-lead)$ ]]; then
+    printf '%s' "$bot"
+    return
+  fi
+  if grep -Eqi '^# PO bot\b' <<< "$prompt"; then printf 'po'
+  elif grep -Eqi '^# BA bot\b' <<< "$prompt"; then printf 'ba'
+  elif grep -Eqi '^# SM bot\b' <<< "$prompt"; then printf 'sm'
+  elif grep -Eqi '^# Bug Police bot\b' <<< "$prompt"; then printf 'bug-police'
+  elif grep -Eqi '^# QC bot\b' <<< "$prompt"; then printf 'qc'
+  elif grep -Eqi '^# Tech Lead bot\b' <<< "$prompt"; then printf 'tech-lead'
+  fi
+}
+
+report_bot_run() {
+  [ -z "$task_key" ] && [ -n "$project_key" ] && [ -n "${CADENCE_TOKEN:-}" ] || return 0
+  local bot_role outcome payload
+  bot_role="$(detect_bot_role)"
+  if [ -z "$bot_role" ]; then
+    log "bot role unknown, skipping usage report"
+    return 0
+  fi
+  outcome="succeeded"
+  if [ "${run_code:-1}" -ne 0 ]; then outcome="failed"; fi
+  payload="$(jq -nc \
+    --arg p "$project_key" \
+    --arg r "$bot_role" \
+    --arg c "$agent" \
+    --arg o "$outcome" \
+    --argjson e "${run_code:-1}" \
+    --arg s "$started_iso" \
+    --arg u "$last_usage_json" \
+    '{project: $p, botRole: $r, agentCli: $c, outcome: $o, exitCode: $e}
+     + (if $s != "" then {startedAt: $s} else {} end)
+     + (if $u != "" then {usage: ($u | fromjson? // null)} else {} end)
+     | with_entries(select(.value != null))')"
+  curl -fsS --max-time 10 -X POST \
+    -H "Authorization: Bearer $CADENCE_TOKEN" \
+    -H 'Content-Type: application/json' \
+    -d "$payload" \
+    "$cadence_url/api/v1/runs" > /dev/null || log "could not report $bot_role bot run to Cadence"
 }
 
 # The monitor serializes reservations across repos. Wait for fresh quota without
 # launching a CLI when both accounts have reported exhaustion.
 pool=http://127.0.0.1:7318
+last_usage_json=""
+started_iso=""
 run_agent() {
   local started ended selected excluded="" limited deadline=$((SECONDS + lock_wait))
   local assigned="$agent" balance=false
   if [[ "$agent" =~ ^(codex|agy)$ && "${CADENCE_BALANCE:-true}" == true ]]; then balance=true; fi
+  started_iso="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   started="$(date +%s%3N)"
   while true; do
     if $balance; then
@@ -465,6 +513,7 @@ if [ "$isolation" != "clone" ]; then
   run_label="${task_key:-${project_key:+$project_key bot}}"
   echo "cadence-run: ${run_label:-task} -> $agent in $workspace (shared)" >&2
   run_agent
+  report_bot_run
   exit "$run_code"
 fi
 
