@@ -40,6 +40,7 @@ import {
   type TokenScope,
 } from './server/store.ts';
 import {
+  BOT_ROLE_IDS,
   DEFAULT_TASK_STATUS,
   EPIC_STATE_IDS,
   EPIC_STATE_LABELS,
@@ -49,6 +50,7 @@ import {
   TASK_STATUS_IDS,
   dispatchBlocker,
   epicProgress,
+  isBotRole,
   isDelivered,
   isEpicState,
   epicMoveBlocker,
@@ -174,7 +176,7 @@ function parseRunUsage(value: unknown): AgentRunUsage | undefined {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
   const src = raw as Record<string, unknown>;
   const usage: AgentRunUsage = {};
-  if (src.agentCli === 'agy' || src.agentCli === 'codex') usage.agentCli = src.agentCli;
+  if (VALID_AGENTS.has(src.agentCli as AgentCliKind)) usage.agentCli = src.agentCli as AgentCliKind;
   const count = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 && v < 1e13 ? Math.round(v) : undefined);
   const intFields = [
     'durationMs',
@@ -522,7 +524,8 @@ async function startServer() {
         { method: 'GET', path: '/api/v1/pipeline/queue', description: 'List tasks queued for local n8n execution (query: project, agentCli)' },
         { method: 'POST', path: '/api/v1/pipeline/claim', description: 'Atomically claim next queued task & get CLI command (body: project, agentCli)' },
         { method: 'POST', path: '/api/v1/webhooks/n8n', description: 'Push n8n/agent execution events (assign, progress, complete, failed, create_backlog)' },
-      { method: 'GET', path: '/api/v1/runs', description: 'Agent run usage telemetry with totals (query: project, task, agentCli, limit)' },
+        { method: 'GET', path: '/api/v1/runs', description: 'Agent & role bot run usage telemetry with totals (query: project, task, botRole, kind, agentCli, limit)' },
+        { method: 'POST', path: '/api/v1/runs', description: 'Report a finished role bot run with optional CADENCE_USAGE telemetry (body: project, botRole, agentCli, outcome, exitCode, startedAt, workflowRunId, usage)' },
         { method: 'POST', path: '/mcp', description: 'MCP server (Streamable HTTP) exposing the same project, task, sprint and velocity operations as tools' },
       ],
     });
@@ -1785,10 +1788,14 @@ async function startServer() {
   app.get('/api/v1/runs', requireExternalAgentAuth, route(async (req, res) => {
     const project = await resolveProject(req, { required: false, fallbackToOnly: false });
     const taskRef = typeof req.query.task === 'string' ? req.query.task.trim() : undefined;
+    const botRole = isBotRole(req.query.botRole) ? req.query.botRole : undefined;
+    const kind = req.query.kind === 'task' || req.query.kind === 'bot' ? req.query.kind : undefined;
     const limit = Number(req.query.limit);
     let runs = await store.listAgentRuns({
       projectId: project?.id,
       taskRef,
+      botRole,
+      kind,
       limit: Number.isFinite(limit) && limit > 0 ? limit : 200,
     });
     if (typeof req.query.agentCli === 'string' && VALID_AGENTS.has(req.query.agentCli as AgentCliKind)) {
@@ -1811,6 +1818,44 @@ async function startServer() {
       },
       runs,
     });
+  }));
+
+  app.post('/api/v1/runs', requireExternalAgentAuth, route(async (req, res) => {
+    const project = (await resolveProject(req))!;
+    const botRole = req.body?.botRole;
+    if (!isBotRole(botRole)) {
+      throw new HttpError(400, `botRole is required (${BOT_ROLE_IDS.join(', ')}).`);
+    }
+    const usage = parseRunUsage(req.body?.usage);
+    const agentCli: AgentCliKind =
+      usage?.agentCli ?? (VALID_AGENTS.has(req.body?.agentCli) ? req.body.agentCli : 'codex');
+    const exitCode = typeof req.body?.exitCode === 'number' ? req.body.exitCode : req.body?.outcome === 'failed' ? 1 : 0;
+    const outcome = req.body?.outcome === 'failed' || exitCode !== 0 ? 'failed' : 'succeeded';
+    const startedAt =
+      typeof req.body?.startedAt === 'string' && !Number.isNaN(Date.parse(req.body.startedAt))
+        ? req.body.startedAt
+        : undefined;
+    const workflowRunId = sanitizeString(req.body?.workflowRunId, 60) || undefined;
+    const finishedAt = new Date().toISOString();
+    const wallClockMs = startedAt ? Date.parse(finishedAt) - Date.parse(startedAt) : NaN;
+    const run = await store.recordAgentRun({
+      projectId: project.id,
+      taskId: null,
+      taskKey: `bot:${botRole}`,
+      botRole,
+      agentCli,
+      outcome,
+      exitCode,
+      ...(workflowRunId ? { workflowRunId } : {}),
+      ...(startedAt ? { startedAt } : {}),
+      finishedAt,
+      ...usage,
+      ...(usage?.durationMs === undefined && Number.isFinite(wallClockMs) && wallClockMs >= 0
+        ? { durationMs: wallClockMs }
+        : {}),
+    });
+    broadcast({ type: 'run:recorded', payload: run });
+    res.status(201).json({ run });
   }));
 
   // =========================================================================
