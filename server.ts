@@ -52,7 +52,10 @@ import {
   MAX_LABELS,
   STATUS_LABELS,
   TASK_STATUS_IDS,
+  defaultAgentBranch,
   dispatchBlocker,
+  sprintNumber,
+  sprintStoryBranch,
   epicProgress,
   isBotRole,
   isDelivered,
@@ -595,6 +598,20 @@ async function startServer() {
   function agentCliOf(task: Task): AgentCliKind | undefined {
     const member = store.getMemberById(task.assigneeId);
     return member?.kind === 'agent' ? member.cliKind : undefined;
+  }
+
+  /**
+   * A task in a numbered sprint runs on sprint-<N>-<KEY>, which cadence-run cuts from sprint-<N>.
+   * The runner's fallback agent/<KEY> was sent back by Bug Police for the wrong branch, so it is
+   * renamed too (the runner carries its commits over). A branch a person named is kept.
+   */
+  async function assignSprintBranch(task: Task): Promise<Task> {
+    if (!task.sprintId) return task;
+    if (task.repoBranch && task.repoBranch !== defaultAgentBranch(task.key)) return task;
+    const sprint = await store.getSprint(task.sprintId);
+    const n = sprint ? sprintNumber(sprint.name) : null;
+    if (n === null) return task;
+    return (await store.updateTask(task.id, { repoBranch: sprintStoryBranch(n, task.key) }, task)) ?? task;
   }
 
   function shouldDispatch(before: Task | null, after: Task, actor: Actor): boolean {
@@ -1866,6 +1883,7 @@ async function startServer() {
       return;
     }
 
+    claimed.task = await assignSprintBranch(claimed.task);
     const baseUrl = getBaseUrl(req);
     // A ticket back from review carries its open findings into the Dev runner's prompt.
     const [openFindings, epic] = await Promise.all([
