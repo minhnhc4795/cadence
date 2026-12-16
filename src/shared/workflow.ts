@@ -1,4 +1,4 @@
-import type { BotRole, EpicState, Task, TaskStatus } from './types.ts';
+import type { AgentCapacity, AgentCliKind, BotRole, EpicState, Task, TaskStatus } from './types.ts';
 
 /**
  * The delivery workflow: seven statuses, one per hand-off between the automations
@@ -355,4 +355,26 @@ export function dispatchBlocker(labels: string[]): string | null {
   if (labels.includes('epic')) return 'labelled epic (split it first)';
   if (labels.includes('needs-split')) return 'labelled needs-split';
   return null;
+}
+
+// ---- Worker quota ----
+
+/** A capacity report older than this says nothing: the worker may be down or the monitor off. */
+export const CAPACITY_STALE_MS = 3 * 60_000;
+
+/**
+ * Until when the worker cannot start a codex or agy run (ms epoch), or 0 when it can now.
+ * The worker balances codex and agy runs across both accounts, so it is paused only when both are:
+ * each publishes blockedUntil, covering a quota rejection and an exhausted window until its reset.
+ * Claude Code is never paused here, and an unknown or stale report never pauses anything.
+ */
+export function quotaPausedUntil(
+  capacity: AgentCapacity | null,
+  reportedAt: number,
+  agentCli: AgentCliKind | undefined = 'codex',
+  now = Date.now()
+): number {
+  if (!capacity || agentCli === 'claude-code' || now - reportedAt > CAPACITY_STALE_MS) return 0;
+  const until = Math.min(capacity.codex.blockedUntil, capacity.agy.blockedUntil);
+  return until > now ? until : 0;
 }

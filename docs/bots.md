@@ -159,7 +159,16 @@ With `CADENCE_BALANCE=true` (the worker default), **Agent Usage → Quota remain
 
 At execution time, each Dev or role run requested as Codex or Agy uses the higher of the two scores. The score is the smaller remaining percentage across the five-hour and weekly windows divided by one plus the number of active runs on that CLI. Ties favor the requested CLI. Known capacity takes precedence over unknown capacity. Claude Code stays pinned. Set `CADENCE_BALANCE=false` in the worker environment and recreate it to disable the monitor and keep assignments fixed.
 
-A quota rejection pauses that CLI for ten minutes. A rejected start may switch to the other CLI. Runs that already reported tool actions are never automatically replayed. If both accounts are exhausted the worker checks again every 30 seconds for up to `CADENCE_LOCK_WAIT` (default 3600 seconds), then exits with code 75. A failed role must be triggered again after that timeout. The worker reports the final CLI in `CADENCE_USAGE`. The historical charts count Dev runs, while the quota panel includes active role bots.
+A CLI is paused when a window falls below `CADENCE_MIN_QUOTA` percent (default 1) until that window resets, and after a quota rejection until the reset of its tightest window (at least ten minutes). A rejected start may switch to the other CLI. Runs that already reported tool actions are never automatically replayed.
+
+When codex and agy are both paused, nothing waits on the worker:
+
+- The dashboard holds new Dev dispatches. The ticket stays `queued` (the activity feed says until when), and `/pipeline/claim` refuses it.
+- The dashboard holds role bot wake-ups (one per project and role) instead of calling n8n. The `release` pack is not held.
+- A run that still reaches the worker starts no CLI. A Dev run exits with code 75 and the message `No agent quota available ... until <time>`; the dashboard puts the ticket back to `queued` instead of `failed` and records no run. A scheduled bot run is skipped with exit code 0.
+- When the worker reports quota again, the dashboard dispatches the held tickets and sends each held wake-up once. A re-queued ticket waits at least ten minutes.
+
+`CADENCE_QUOTA_WAIT` (seconds, default 0) makes a run wait for quota on the worker instead, checking every 30 seconds. Claude Code runs are never held. The worker reports the final CLI in `CADENCE_USAGE`. The historical charts count Dev runs, while the quota panel includes active role bots.
 
 ## Lockers: the PO's and BA's memory
 
