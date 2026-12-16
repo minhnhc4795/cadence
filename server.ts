@@ -10,7 +10,9 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import { createCadenceMcpServer } from './server/mcp.ts';
 import { buildAgentPrompt, buildCliCommand, buildN8nWorkflowJson } from './src/shared/agentCommands.ts';
 import type {
+  AccountCapacity,
   AgentCapacity,
+  CliCapacity,
   AgentCliKind,
   AgentRunUsage,
   EpicState,
@@ -198,6 +200,7 @@ function parseRunUsage(value: unknown): AgentRunUsage | undefined {
   const model = sanitizeString(src.model, 80);
   if (model) usage.model = model;
   if (src.orchestrated === true) usage.orchestrated = true;
+  if (typeof src.agentAccount === 'string' && /^[a-z0-9][a-z0-9_-]{0,31}$/.test(src.agentAccount)) usage.agentAccount = src.agentAccount;
   if (usage.totalTokens === undefined && (usage.inputTokens !== undefined || usage.outputTokens !== undefined)) {
     // Reasoning tokens are already inside outputTokens for the CLIs that report them.
     usage.totalTokens = (usage.inputTokens ?? 0) + (usage.outputTokens ?? 0);
@@ -442,15 +445,24 @@ async function startServer() {
       remaining: typeof w?.remaining === 'number' && w.remaining >= 0 && w.remaining <= 100 ? w.remaining : null,
       reset: time(w?.reset) || null,
     });
-    const read = (cli: keyof AgentCapacity) => {
-      const q = req.body?.[cli];
-      return {
-        short: readWindow(q?.short), week: readWindow(q?.week),
-        checkedAt: Math.min(Date.now(), time(q?.checkedAt)), blockedUntil: time(q?.blockedUntil),
-        active: Number.isSafeInteger(q?.active) && q.active >= 0 ? q.active : 0,
-      };
-    };
-    capacity = { codex: read('codex'), agy: read('agy') };
+    const readCli = (q: any): CliCapacity => ({
+      short: readWindow(q?.short), week: readWindow(q?.week),
+      checkedAt: Math.min(Date.now(), time(q?.checkedAt)), blockedUntil: time(q?.blockedUntil),
+      active: Number.isSafeInteger(q?.active) && q.active >= 0 ? q.active : 0,
+    });
+    const names = (v: unknown) => Array.isArray(v)
+      ? v.filter((s): s is string => typeof s === 'string' && /^[a-z0-9_-]{1,40}$/.test(s)).slice(0, 50) : [];
+    const accounts: AccountCapacity[] = (Array.isArray(req.body?.accounts) ? req.body.accounts : [])
+      .filter((a: any) => (a?.cli === 'codex' || a?.cli === 'agy') && typeof a.name === 'string' && /^[a-z0-9][a-z0-9_-]{0,31}$/.test(a.name))
+      .slice(0, 100)
+      .map((a: any) => ({
+        ...readCli(a), cli: a.cli, name: a.name, enabled: a.enabled !== false,
+        loggedIn: typeof a.loggedIn === 'boolean' ? a.loggedIn : null,
+        priority: Number.isSafeInteger(a.priority) && Math.abs(a.priority) < 1e4 ? a.priority : 0,
+        maxJobs: Number.isSafeInteger(a.maxJobs) && a.maxJobs >= 0 && a.maxJobs < 1000 ? a.maxJobs : 0,
+        projects: names(a.projects), roles: names(a.roles),
+      }));
+    capacity = { codex: readCli(req.body?.codex), agy: readCli(req.body?.agy), ...(accounts.length ? { accounts } : {}) };
     capacityAt = Date.now();
     res.sendStatus(204);
     onCapacity();

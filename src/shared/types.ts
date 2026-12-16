@@ -91,6 +91,8 @@ export interface AgentRunUsage {
   costUsd?: number;
   numTurns?: number;
   model?: string;
+  /** The worker account that ran it (cadence-auth): "default" or a named Codex/agy login. */
+  agentAccount?: string;
   /** Run with the orchestrate label: the agent split the work across subagents. */
   orchestrated?: boolean;
 }
@@ -320,10 +322,28 @@ export interface CapacityWindow {
   reset: number | null;
 }
 
-export type AgentCapacity = Record<'codex' | 'agy', {
+export interface CliCapacity {
   short: CapacityWindow;
   week: CapacityWindow;
   active: number;
   checkedAt: number;
   blockedUntil: number;
-}>;
+}
+
+/** One worker login (cadence-auth). Credentials stay on the worker; this is its metadata and quota. */
+export interface AccountCapacity extends CliCapacity {
+  cli: 'codex' | 'agy';
+  name: string;
+  enabled: boolean;
+  /** null: the worker could not tell. */
+  loggedIn: boolean | null;
+  priority: number;
+  /** 0: no limit. */
+  maxJobs: number;
+  /** Project keys and roles it is limited to; empty means all. */
+  projects: string[];
+  roles: string[];
+}
+
+/** Per CLI, the best of its accounts (paused only while all are); then every account. */
+export type AgentCapacity = Record<'codex' | 'agy', CliCapacity> & { accounts?: AccountCapacity[] };

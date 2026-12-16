@@ -63,10 +63,11 @@ RUN usermod -l agent -d /home/agent -m node \
 
 COPY sshd_config /etc/ssh/sshd_config
 COPY entrypoint.sh /usr/local/bin/entrypoint.sh
-COPY cadence-run cadence-pack cadence-mcp-setup capacity.mjs /usr/local/bin/
+COPY cadence-run cadence-pack cadence-mcp-setup capacity.mjs accounts.mjs cadence-auth.mjs /usr/local/bin/
 # Scripts may have been checked out with CRLF on Windows.
-RUN sed -i 's/\r$//' /usr/local/bin/entrypoint.sh /usr/local/bin/cadence-run /usr/local/bin/cadence-pack /usr/local/bin/cadence-mcp-setup /etc/ssh/sshd_config \
- && chmod 755 /usr/local/bin/entrypoint.sh /usr/local/bin/cadence-run /usr/local/bin/cadence-pack /usr/local/bin/cadence-mcp-setup
+RUN sed -i 's/\r$//' /usr/local/bin/entrypoint.sh /usr/local/bin/cadence-auth.mjs /usr/local/bin/cadence-run /usr/local/bin/cadence-pack /usr/local/bin/cadence-mcp-setup /etc/ssh/sshd_config \
+ && chmod 755 /usr/local/bin/entrypoint.sh /usr/local/bin/cadence-run /usr/local/bin/cadence-pack /usr/local/bin/cadence-mcp-setup /usr/local/bin/cadence-auth.mjs \
+ && ln -sf cadence-auth.mjs /usr/local/bin/cadence-auth
 
 WORKDIR /workspace
 EXPOSE 2222

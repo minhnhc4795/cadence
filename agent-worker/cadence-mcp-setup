@@ -2,6 +2,8 @@
 # Registers the Cadence MCP server with Claude Code, Codex and agy for the `agent` user.
 # The entrypoint runs it on every start, so a changed CADENCE_URL or CADENCE_TOKEN takes effect
 # on restart. Run it by hand with:  docker exec -u agent cadence-agent-worker cadence-mcp-setup
+# Every Codex and agy account made with cadence-auth gets it too. `cadence-mcp-setup <codex|agy> <name>`
+# sets up that one account only (cadence-auth runs it after a login).
 set -uo pipefail
 
 if [ -r /etc/cadence-agent.env ]; then . /etc/cadence-agent.env; fi
@@ -26,22 +28,41 @@ step() {
   fi
 }
 
+only_cli="${1:-}" only_name="${2:-}"
+accounts_dir="${CADENCE_ACCOUNTS_DIR:-$HOME/.cadence-accounts}"
+
 # Claude Code keeps the header in ~/.claude.json (user scope, every project).
-if command -v claude > /dev/null; then
+if [ -z "$only_cli" ] && command -v claude > /dev/null; then
   timeout 30 claude mcp remove --scope user "$name" > /dev/null 2>&1
   step "claude-code" claude mcp add --scope user --transport http "$name" "$url" \
     --header "Authorization: Bearer $CADENCE_TOKEN"
 fi
 
 # Codex reads the token from CADENCE_TOKEN at run time, which cadence-run exports.
-if command -v codex > /dev/null; then
-  timeout 30 codex mcp remove "$name" > /dev/null 2>&1
-  step "codex" codex mcp add "$name" --url "$url" --bearer-token-env-var CADENCE_TOKEN
-fi
+setup_codex() {
+  local label="$1"; shift
+  timeout 30 env "$@" codex mcp remove "$name" > /dev/null 2>&1
+  step "$label" env "$@" codex mcp add "$name" --url "$url" --bearer-token-env-var CADENCE_TOKEN
+}
 
 # agy keeps the header in ~/.gemini/config/mcp_config.json.
-if command -v agy > /dev/null; then
-  step "agy" agy mcp add --type http --header "Authorization: Bearer $CADENCE_TOKEN" "$name" "$url"
-fi
+setup_agy() {
+  local label="$1"; shift
+  step "$label" env "$@" agy mcp add --type http --header "Authorization: Bearer $CADENCE_TOKEN" "$name" "$url"
+}
+
+# The default account ("default"), then each named account: CODEX_HOME or HOME points at its folder.
+for cli in codex agy; do
+  [ -z "$only_cli" ] || [ "$only_cli" = "$cli" ] || continue
+  command -v "$cli" > /dev/null || continue
+  if [ -z "$only_name" ] || [ "$only_name" = default ]; then "setup_$cli" "$cli" "HOME=$HOME"; fi
+  for dir in "$accounts_dir/$cli"/*/; do
+    account="$(basename "$dir")"
+    [ -d "$dir/home" ] && [ "$account" != default ] || continue
+    [ -z "$only_name" ] || [ "$only_name" = "$account" ] || continue
+    if [ "$cli" = codex ]; then setup_codex "codex/$account" "CODEX_HOME=${dir}home/.codex"
+    else setup_agy "agy/$account" "HOME=${dir}home"; fi
+  done
+done
 
 exit $status

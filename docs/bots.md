@@ -170,6 +170,24 @@ When codex and agy are both paused, nothing waits on the worker:
 
 `CADENCE_QUOTA_WAIT` (seconds, default 0) makes a run wait for quota on the worker instead, checking every 30 seconds. Claude Code runs are never held. The worker reports the final CLI in `CADENCE_USAGE`. The historical charts count Dev runs, while the quota panel includes active role bots.
 
+### Several accounts per CLI
+
+The worker can hold more than one Codex and agy login. Each account has its own folder under `~/.cadence-accounts/<cli>/<name>/` on the `agent_home` volume, so logins survive rebuilds. Codex runs it with `CODEX_HOME`, agy with `HOME` pointing there. The CLI's existing login is the account `default`. With no other account, nothing changes.
+
+```bash
+docker exec -it -u agent cadence-agent-worker cadence-auth login codex work      # device code
+docker exec -it -u agent cadence-agent-worker cadence-auth login agy team-02     # sign-in URL, paste the code
+docker exec -it -u agent cadence-agent-worker cadence-auth status                # login, quota, active runs
+docker exec -u agent cadence-agent-worker cadence-auth set codex work priority=1 max-jobs=2
+docker exec -u agent cadence-agent-worker cadence-auth set agy team-02 projects=CAD roles=dev,qc
+docker exec -u agent cadence-agent-worker cadence-auth disable codex default
+docker exec -u agent cadence-agent-worker cadence-auth remove codex work
+```
+
+A login also registers the Cadence MCP server for that account. A new Codex account copies `~/.codex/config.toml` from the default one. The monitor reads every enabled account once per minute, and the scoring above then applies per account. A higher `priority` wins over any score. `max-jobs` limits the account's concurrent runs. `projects` and `roles` limit what it takes: `dev` is a ticket run, the others are the role bots. A named account that is signed out, or whose login a run rejects, sits out until it signs in again. A quota rejection pauses only that account, and an unstarted run moves on to the next one. For each CLI, Cadence sees the best account. The CLI counts as paused only when all its accounts are. The full list is under `accounts` in `/api/v1/agent-capacity`. The account that ran each run is recorded as `agentAccount` in `CADENCE_USAGE` and in `agent_runs.agent_account`.
+
+Use several accounts only if each provider's terms allow it. Examples are separate team seats, or a work account and a personal one.
+
 ## Lockers: the PO's and BA's memory
 
 Each project gives the PO and the BA a locker in Cadence's database (table `bot_lockers`, pgvector):
