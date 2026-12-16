@@ -1,4 +1,5 @@
 import type { AgentCliKind, ReviewFinding, Task } from './types.ts';
+import { sprintBranch } from './workflow.ts';
 
 /** Room the open findings may take in the Dev runner's prompt. */
 const FINDINGS_PROMPT_BUDGET = 2400;
@@ -31,13 +32,36 @@ export function buildAgentPrompt(
     epic ? `It is part of epic ${clean(epic.key)}: ${clean(epic.title)}; stay within this ticket's scope.` : '',
     task.description ? `Requirements: ${clean(task.description)}` : '',
     task.repoBranch ? `Work on branch: ${clean(task.repoBranch)}.` : '',
+    branchBasePrompt(task.repoBranch),
     task.labels.includes('merge-conflict')
       ? 'The Tech Lead returned this ticket for a merge conflict. First identify its sprint via Cadence and the corresponding sprint-<N> branch. Merge origin/sprint-<N> into your task branch, resolve conflicts preserving both changes, and verify the sprint tip is an ancestor of HEAD. Do not rewrite history or push to the sprint branch. Avoid reimplementing completed work. Report any unresolved conflict.'
       : '',
     findingsPrompt(openFindings),
-    'Run tests and summarize modified files before reporting completion.',
+    REWORK_CHECKLIST,
   ].filter(Boolean);
   return parts.join(' ');
+}
+
+/**
+ * What Bug Police and QC sent tickets back for most often. Each round of rework costs a Dev run
+ * plus a fresh audit and QC, so the runner checks these before it reports.
+ */
+const REWORK_CHECKLIST =
+  'Before you report, check each point, because review sends a ticket back for these: ' +
+  '(a) Rules: follow the repo CONSTITUTION.md, AGENTS.md or CLAUDE.md, including its branch, cache-invalidation and CI rules. ' +
+  '(b) Scope: meet every acceptance criterion, and change no live behaviour the criteria do not ask for (queries, ranking, selection order, output). ' +
+  '(c) Existing guards: before changing selection, claim, locking or config logic, list the guards and branches it has now (flags, overrides, pins, locks, fallbacks) and keep each one, with a test. ' +
+  '(d) Partial failure: one invalid item in a batch must not drop the valid ones, and incomplete or invalid input must never delete or overwrite stored data. ' +
+  '(e) Edge cases: test the limit exactly hit and exceeded, empty tokens, case and spacing variants, and negative cases that must not match. ' +
+  '(f) Tests: a test must fail without your change and cover what the criterion says (several items, not just one). Run the full CI gate of the repo, not a subset. ' +
+  'Then list each acceptance criterion with the code and test that meet it, and the modified files.';
+
+/** A sprint story branch must stay cut from its sprint branch, which review diffs it against. */
+function branchBasePrompt(repoBranch: string): string {
+  const m = /^sprint-(\d+)-/.exec(repoBranch);
+  if (!m) return '';
+  const base = sprintBranch(Number(m[1]));
+  return `It is cut from ${base}: if origin/${base} has moved, merge it in; never base it on main or master, and commit only on this branch.`;
 }
 
 function findingsPrompt(findings: ReviewFinding[]): string {

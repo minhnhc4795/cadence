@@ -125,6 +125,24 @@ export const DELIVERED_STATUSES: readonly TaskStatus[] = ['ready_to_release', 'd
 
 export const isDelivered = (status: TaskStatus) => DELIVERED_STATUSES.includes(status);
 
+/** N of a sprint named "Sprint N …", or null when the name carries no number. */
+export function sprintNumber(sprintName: string): number | null {
+  const m = /^\s*sprint\s*(\d{1,4})\b/i.exec(sprintName);
+  return m ? Number(m[1]) : null;
+}
+
+/** The sprint branch the Tech Lead merges into: sprint-<N>. */
+export const sprintBranch = (n: number) => `sprint-${n}`;
+
+/**
+ * A story's branch in sprint N: sprint-<N>-<KEY>, cut from sprint-<N>. Bug Police diffs it against
+ * sprint-<N> and the Tech Lead merges it there, so a branch cut elsewhere fails review.
+ */
+export const sprintStoryBranch = (n: number, taskKey: string) => `${sprintBranch(n)}-${taskKey}`;
+
+/** The runner's fallback branch for a task outside a numbered sprint. */
+export const defaultAgentBranch = (taskKey: string) => `agent/${taskKey}`;
+
 /** WIP: the ticket is in progress, or an agent run for it is queued, claimed or running. */
 export function isWip(task: Pick<Task, 'status' | 'pipelineState'>): boolean {
   return (

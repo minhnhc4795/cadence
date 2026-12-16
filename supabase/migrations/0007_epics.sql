@@ -14,7 +14,8 @@ alter table public.tasks drop constraint if exists tasks_epic_state_check;
 alter table public.tasks
   add constraint tasks_epic_state_check check (
     -- "is not null" matters: NULL in (...) is NULL, which a check constraint lets through.
-    (type = 'epic' and epic_state is not null and epic_state in ('idea', 'active', 'done', 'rejected'))
+    -- 'proposed' comes from 0009; it is listed here too, so a re-run after 0009 passes on its rows.
+    (type = 'epic' and epic_state is not null and epic_state in ('idea', 'proposed', 'active', 'done', 'rejected'))
     or (type <> 'epic' and epic_state is null)
   );
 

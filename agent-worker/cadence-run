@@ -9,7 +9,8 @@
 #
 # Isolation (CADENCE_ISOLATION):
 #   clone  (default) Each task runs in its own clone of the workspace repo under CADENCE_RUNS_DIR,
-#          on branch BRANCH (default agent/<TASK-KEY>). Afterwards the changes are committed and
+#          on branch BRANCH (default agent/<TASK-KEY>; a new sprint-<N>-<KEY> starts from sprint-<N>).
+#          Afterwards the changes are committed and
 #          the branch is pushed back to the workspace repo. Tasks run in parallel, CLIs included.
 #   shared Runs in the workspace itself, one task at a time (the old behaviour). Used as well for
 #          runs without a task key, and when the workspace is not a git repo with a commit.
@@ -627,8 +628,21 @@ if git show-ref --verify --quiet "refs/heads/$branch"; then
 elif git show-ref --verify --quiet "refs/remotes/origin/$branch"; then
   git checkout --quiet -b "$branch" "origin/$branch" >&2
 else
-  # New work starts from the workspace's current HEAD.
-  git checkout --quiet -b "$branch" "$(git -C "$workspace" rev-parse HEAD)" >&2
+  # Where new work starts: the task's earlier agent/<KEY> branch (Cadence renamed it to the sprint
+  # branch, so its commits carry over), else sprint-<N> for a sprint-<N>-<KEY> branch (Bug Police
+  # diffs against it and the Tech Lead merges into it), else the workspace's current HEAD.
+  base="$(git -C "$workspace" rev-parse HEAD)"
+  legacy="agent/$task_key"
+  sprint_base=""
+  if [[ "$branch" =~ ^(sprint-[0-9]+)- ]]; then sprint_base="${BASH_REMATCH[1]}"; fi
+  if [ "$branch" != "$legacy" ] && git show-ref --verify --quiet "refs/remotes/origin/$legacy"; then
+    base="origin/$legacy"
+  elif [ -n "$sprint_base" ] && git show-ref --verify --quiet "refs/remotes/origin/$sprint_base"; then
+    base="origin/$sprint_base"
+  elif [ -n "$sprint_base" ]; then
+    log "no $sprint_base in $workspace: $branch starts from the workspace HEAD"
+  fi
+  git checkout --quiet -b "$branch" "$base" >&2
 fi
 
 log "$task_key -> $agent in $run_dir on $branch (repo $workspace)"
