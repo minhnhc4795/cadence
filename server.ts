@@ -56,6 +56,7 @@ import {
   epicMoveBlocker,
   labelDef,
   labelsOnEntering,
+  quotaPausedUntil,
 } from './src/shared/workflow.ts';
 
 dotenv.config();
@@ -430,6 +431,11 @@ async function startServer() {
 
   // Single worker, account-wide snapshot. Accept only numeric capacity data.
   let capacity: AgentCapacity | null = null;
+  let capacityAt = 0;
+  // Set once the dispatch handlers exist: re-dispatches held work when quota returns.
+  let onCapacity = () => {};
+  /** Until when the worker cannot start a run on this CLI (ms epoch), 0 when it can now. */
+  const quotaPause = (agentCli?: AgentCliKind) => quotaPausedUntil(capacity, capacityAt, agentCli);
   app.post('/api/v1/agent-capacity', requireExternalAgentAuth, (req, res) => {
     const time = (v: unknown) => typeof v === 'number' && Number.isSafeInteger(v) && v > 0 && v < 1e13 ? v : 0;
     const readWindow = (w: { remaining?: number; reset?: number } | undefined) => ({
@@ -445,7 +451,9 @@ async function startServer() {
       };
     };
     capacity = { codex: read('codex'), agy: read('agy') };
+    capacityAt = Date.now();
     res.sendStatus(204);
+    onCapacity();
   });
   app.get('/api/workspace/agent-capacity', requireWorkspaceAccess, (_req, res) => {
     res.set('Cache-Control', 'no-store').json(capacity);
@@ -532,7 +540,7 @@ async function startServer() {
   });
 
   // ---- Shared Handlers for Mutations (used by both Workspace UI & External Agent API) ----
-  const roleBots = createRoleBots(store);
+  const roleBots = createRoleBots(store, () => quotaPause());
   const lockers = new LockerStore(store.client);
   // Entries written while the embeddings service was down get their vectors once it is back.
   if (lockers.semantic) {
@@ -578,6 +586,46 @@ async function startServer() {
     return ((statusChanged || assigneeChanged) && inDispatchStatus) || queuedNow;
   }
 
+  // Queued tasks held back for quota: task id -> earliest re-dispatch (ms epoch, 0: as soon as quota returns).
+  const quotaHeld = new Map<string, number>();
+  const SYSTEM_ACTOR: Actor = { name: 'Cadence', kind: 'n8n' };
+  let resuming = false;
+  let scannedAfterStart = false;
+
+  /** Re-dispatches held tasks and role wake-ups once the worker has quota again. */
+  async function resumeAfterQuota() {
+    if (resuming || quotaPause()) return;
+    resuming = true;
+    try {
+      // Held tasks do not survive a restart: after one, pick up agent tasks left queued for a while.
+      if (!scannedAfterStart && capacity && process.env.N8N_DISPATCH_WEBHOOK_URL?.trim()) {
+        scannedAfterStart = true;
+        const stale = Date.now() - 2 * 60_000;
+        for (const t of await store.listTasks()) {
+          if (t.pipelineState === 'queued' && !isDelivered(t.status) && t.type !== 'epic' && agentCliOf(t) &&
+              Date.parse(t.updatedAt) < stale && !quotaHeld.has(t.id)) quotaHeld.set(t.id, 0);
+        }
+      }
+      roleBots.resume();
+      const now = Date.now();
+      for (const [id, notBefore] of quotaHeld) {
+        if (notBefore > now) continue;
+        quotaHeld.delete(id);
+        const task = await store.findTask(id);
+        if (!task || task.pipelineState !== 'queued' || isDelivered(task.status) || task.type === 'epic' || !agentCliOf(task)) continue;
+        if (quotaPause(agentCliOf(task))) { quotaHeld.set(id, 0); continue; }
+        await dispatchToN8n(task, SYSTEM_ACTOR);
+      }
+    } catch (err) {
+      console.error('Resuming held agent work failed:', err instanceof Error ? err.message : err);
+    } finally {
+      resuming = false;
+    }
+  }
+  onCapacity = () => void resumeAfterQuota();
+  // Also on a timer: a re-queued run's retry time can pass between capacity reports.
+  setInterval(() => void resumeAfterQuota(), 60_000).unref();
+
   /** Marks the task queued (awaited), then calls the n8n webhook in the background. */
   async function dispatchToN8n(task: Task, actor: Actor): Promise<Task> {
     const url = process.env.N8N_DISPATCH_WEBHOOK_URL!.trim();
@@ -585,6 +633,26 @@ async function startServer() {
     const queued =
       task.pipelineState === 'queued' ? task : (await store.updateTask(task.id, { pipelineState: 'queued' }, task)) ?? task;
     if (queued !== task) await broadcastTask('task:updated', queued);
+
+    // No quota on the worker: the run would only wait or fail. Keep it queued and send it when quota returns.
+    const pausedUntil = quotaPause(agentCli);
+    if (pausedUntil) {
+      if (!quotaHeld.has(queued.id)) {
+        await recordActivity({
+          projectId: queued.projectId,
+          actorName: actor.name,
+          actorKind: actor.kind,
+          agentCli,
+          action: `Holding ${queued.key}: no agent quota`,
+          taskKey: queued.key,
+          taskId: queued.id,
+          details: `Codex and agy are out of quota until ${new Date(pausedUntil).toISOString()}; it is dispatched when quota returns.`,
+        });
+      }
+      quotaHeld.set(queued.id, 0);
+      return queued;
+    }
+    quotaHeld.delete(queued.id);
 
     const project = await store.findProject(queued.projectId);
     const body = JSON.stringify({
@@ -1364,6 +1432,9 @@ async function startServer() {
       existing.lastAgentRun?.workflowRunId ||
       `n8n-${crypto.randomUUID().slice(0, 6)}`;
 
+    // cadence-run's line when codex and agy are both out of quota and it started no CLI (exit 75).
+    const quotaSkipped = event === 'failed' && req.body?.exitCode === 75 && /No agent quota available/.test(summary);
+
     let status: TaskStatus = existing.status;
     let pipelineState: PipelineState = existing.pipelineState;
     let action = `Pipeline event on ${existing.key}`;
@@ -1383,6 +1454,10 @@ async function startServer() {
         status === 'done'
           ? `${agentDisplay} completed ${existing.key} (+${existing.storyPoints} pts)`
           : `${agentDisplay} finished ${existing.key} -> ${STATUS_LABELS[status]}`;
+    } else if (event === 'failed' && quotaSkipped) {
+      // cadence-run started no CLI: re-queue the task and send it again when quota returns.
+      pipelineState = 'queued';
+      action = `No agent quota for ${existing.key}: re-queued until quota returns`;
     } else if (event === 'failed') {
       pipelineState = 'failed';
       action = `${agentDisplay} run failed on ${existing.key}`;
@@ -1414,9 +1489,12 @@ async function startServer() {
     const velocity = updated ? await broadcastTask('task:updated', updated) : await store.getVelocity(existing.projectId);
 
     if (updated) roleBots.changed(existing, updated);
+    // Retry no sooner than ten minutes, so a stale quota report cannot loop the dispatch.
+    if (updated && quotaSkipped) quotaHeld.set(updated.id, Math.max(Date.now() + 10 * 60_000, quotaPause()));
 
     // Telemetry: every finished run becomes one agent_runs row, with or without reported usage.
-    if (finished) {
+    // A run skipped for quota never started, so it is not recorded.
+    if (finished && !quotaSkipped) {
       const finishedAt = new Date().toISOString();
       // The claim stamped startedAt; a run reported without a claim has no start.
       const startedAt = existing.pipelineState === 'running' ? existing.lastAgentRun?.startedAt : undefined;
@@ -1742,12 +1820,17 @@ async function startServer() {
     const workflowRunId = sanitizeString(req.body?.workflowRunId, 60) || undefined;
     const project = await resolveProject(req, { required: false, fallbackToOnly: false });
 
-    if (taskRef) {
-      const target = await store.findTask(taskRef);
-      if (target?.type === 'epic') {
-        res.json({ claimed: false, task: null, reason: `${target.key} is an epic; claim one of its stories.` });
-        return;
-      }
+    const target = taskRef ? await store.findTask(taskRef) : null;
+    if (target?.type === 'epic') {
+      res.json({ claimed: false, task: null, reason: `${target.key} is an epic; claim one of its stories.` });
+      return;
+    }
+    // Without quota the run would only wait on the worker; the task stays queued until quota returns.
+    const pausedUntil = quotaPause(target ? agentCliOf(target) : agentCli);
+    if (pausedUntil) {
+      if (target) quotaHeld.set(target.id, 0);
+      res.json({ claimed: false, task: null, reason: `No agent quota until ${new Date(pausedUntil).toISOString()}; the task stays queued.` });
+      return;
     }
     const claimed = await store.claimNextQueuedTask({ projectId: project?.id, agentCli, taskRef, workflowRunId });
     if (!claimed) {

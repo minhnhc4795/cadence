@@ -58,19 +58,47 @@ async function agy() {
   return agyWindows(JSON.parse(stdout).command.data.groups, process.env.AGY_ARGS || '');
 }
 
+// Below this remaining percentage a window counts as exhausted.
+const minQuota = Number(process.env.CADENCE_MIN_QUOTA ?? 1);
+const retryMs = 600000;
+
+// When a CLI can take work again: 0 when it can now. A quota rejection pauses it; so does a fresh
+// reading of an exhausted window, until that window resets (or for ten minutes when no reset is known).
+export function pausedUntil(q, now = Date.now()) {
+  let until = q.blockedUntil > now ? q.blockedUntil : 0;
+  for (const w of [q.short, q.week]) {
+    if (!Number.isFinite(w?.remaining) || w.remaining >= minQuota) continue;
+    if (!w.reset) until = Math.max(until, now + retryMs);
+    else if (w.reset > now) until = Math.max(until, w.reset);
+  }
+  return until;
+}
+
+// After a quota rejection: the reset of the tightest window when the reading explains it, else ten minutes.
+export function rejectedUntil(q, now = Date.now()) {
+  const tight = [q.short, q.week].filter(w => Number.isFinite(w?.remaining) && w.remaining <= 10 && w.reset > now)
+    .sort((a, b) => a.remaining - b.remaining)[0];
+  return Math.min(Math.max(now + retryMs, tight?.reset ?? 0), now + 7 * 86400000);
+}
+
 // Prefer the less constrained account. Concurrent jobs share its remaining capacity.
 export function choose(snapshot, preferred, exclude, now = Date.now()) {
   const order = [preferred, ...clis.filter(cli => cli !== preferred)];
   let best = 'wait', score = -Infinity;
   for (const cli of order) {
     const q = snapshot[cli];
-    if (cli === exclude || q.blockedUntil > now) continue;
+    if (cli === exclude || pausedUntil(q, now) > now) continue;
     const values = [q.short, q.week].map(w => w?.remaining).filter(Number.isFinite);
-    if (values.includes(0)) continue;
     const rank = values.length ? Math.min(...values) / (1 + q.active) : -q.active;
     if (rank > score) { best = cli; score = rank; }
   }
   return best;
+}
+
+// The earliest time one of the CLIs (other than exclude) is expected to take work again.
+export function nextFree(snapshot, exclude, now = Date.now()) {
+  const times = clis.filter(cli => cli !== exclude).map(cli => pausedUntil(snapshot[cli], now));
+  return Math.min(...times);
 }
 
 function monitor() {
@@ -81,11 +109,13 @@ function monitor() {
     for (const pid of jobs.keys()) {
       try { process.kill(pid, 0); } catch { jobs.delete(pid); }
     }
-    const result = {};
+    const result = {}, now = Date.now();
     for (const cli of clis) {
       const active = [...jobs.values()].filter(value => value === cli).length;
-      const fresh = Date.now() - quota[cli].checkedAt < 180000;
-      result[cli] = { ...(fresh ? quota[cli] : {}), active, blockedUntil: blocked[cli] };
+      const fresh = now - quota[cli].checkedAt < 180000;
+      const q = { ...(fresh ? quota[cli] : {}), active, blockedUntil: blocked[cli] };
+      // Published as one pause, so Cadence holds dispatches and bot wake-ups while it lasts.
+      result[cli] = { ...q, blockedUntil: pausedUntil(q, now) };
     }
     return result;
   }
@@ -124,11 +154,17 @@ function monitor() {
     }
     await ready;
     if (url.pathname === '/reserve') {
-      const pick = jobs.get(pid) ?? choose(snapshot(), cli, url.searchParams.get('exclude'));
+      const exclude = url.searchParams.get('exclude');
+      const current = snapshot();
+      const pick = jobs.get(pid) ?? choose(current, cli, exclude);
       if (pick !== 'wait') jobs.set(pid, pick);
-      res.end(pick);
+      // "wait <ms epoch>": no CLI can take work before that time.
+      res.end(pick === 'wait' ? 'wait ' + nextFree(current, exclude) : pick);
     } else if (url.pathname === '/release') {
-      if (jobs.get(pid) === cli && url.searchParams.get('limited') === '1') blocked[cli] = Date.now() + 600000;
+      if (jobs.get(pid) === cli && url.searchParams.get('limited') === '1') {
+        const fresh = Date.now() - quota[cli].checkedAt < 180000;
+        blocked[cli] = rejectedUntil(fresh ? quota[cli] : {});
+      }
       jobs.delete(pid);
       res.end();
     } else { res.writeHead(404).end(); return; }

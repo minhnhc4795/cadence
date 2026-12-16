@@ -36,6 +36,7 @@ For each `in_progress` task of the sprint:
 - `pipelineState` `failed`: read `lastAgentRun.summary` and `cadence_list_agent_runs { project: "{{PROJECT}}", task: <key>, limit: 5 }`.
   - Retry with `cadence_update_task { idOrKey, pipelineState: "queued" }` only if the failure is transient (webhook or SSH unreachable, timeout, quota exhausted, exit code 75) **and** the ticket has fewer than 2 failed runs in a row. If the failure was the CLI's quota, assign the other CLI first when it can take work. A retry uses a slot of the budget.
   - Otherwise do not retry; put the key, the summary and the number of failed runs in your report for the human.
+- `pipelineState` `queued` with `lastAgentRun.summary` starting "No agent quota available": the dashboard holds it and dispatches it when quota returns. Do not re-queue or reassign it; list it under Skipped (quota).
 - `pipelineState` `claimed` or `running` with `lastAgentRun.startedAt` more than 3 hours ago: report it as possibly stuck. Do not change it.
 
 ## 5. Report

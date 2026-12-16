@@ -30,6 +30,10 @@ workspace="${CADENCE_WORKSPACE:-/workspace}"
 runs_dir="${CADENCE_RUNS_DIR:-/runs}"
 isolation="${CADENCE_ISOLATION:-clone}"
 lock_wait="${CADENCE_LOCK_WAIT:-3600}"
+# How long a run waits for quota when both codex and agy are paused (default: not at all). A task
+# run then exits 75 and Cadence re-queues it for when quota returns; a bot run is skipped.
+quota_wait="${CADENCE_QUOTA_WAIT:-0}"
+[[ "$quota_wait" =~ ^[0-9]+$ ]] || quota_wait=0
 
 if [[ -n "$task_key" && ! "$task_key" =~ ^[A-Za-z0-9_-]{1,40}$ ]]; then
   echo "cadence-run: invalid task key" >&2
@@ -424,13 +428,14 @@ report_bot_run() {
     "$cadence_url/api/v1/runs" > /dev/null || log "could not report $bot_role bot run to Cadence"
 }
 
-# The monitor serializes reservations across repos. Wait for fresh quota without
-# launching a CLI when both accounts have reported exhaustion.
+# The monitor serializes reservations across repos. When both accounts are paused (exhausted
+# or rejected), no CLI starts: the run waits up to CADENCE_QUOTA_WAIT, then gives up.
 pool=http://127.0.0.1:7318
 last_usage_json=""
 started_iso=""
+quota_skipped=false
 run_agent() {
-  local started ended selected excluded="" limited deadline=$((SECONDS + lock_wait))
+  local started ended selected excluded="" limited deadline=$((SECONDS + quota_wait)) free_at
   local assigned="$agent" balance=false
   if [[ "$agent" =~ ^(codex|agy)$ && "${CADENCE_BALANCE:-true}" == true ]]; then balance=true; fi
   started_iso="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -442,10 +447,18 @@ run_agent() {
         selected="$agent"
         balance=false
       fi
-      if [ "$selected" = wait ]; then
+      if [ "${selected%% *}" = wait ]; then
         if (( SECONDS >= deadline )); then
-          echo "No agent quota available within ${lock_wait}s"
+          free_at="${selected#wait}"; free_at="${free_at// /}"
+          if [[ "$free_at" =~ ^[0-9]{10,13}$ ]]; then
+            free_at="until $(date -u -d "@$((free_at / 1000))" +%Y-%m-%dT%H:%M:%SZ)"
+          else
+            free_at="for now"
+          fi
+          # Cadence matches this line to re-queue the task instead of failing it.
+          echo "No agent quota available: codex and agy are paused $free_at. Nothing was run."
           run_code=75
+          quota_skipped=true
           return
         fi
         sleep 30
@@ -513,6 +526,11 @@ if [ "$isolation" != "clone" ]; then
   run_label="${task_key:-${project_key:+$project_key bot}}"
   echo "cadence-run: ${run_label:-task} -> $agent in $workspace (shared)" >&2
   run_agent
+  if $quota_skipped && [ -z "$task_key" ]; then
+    # A bot that never started is not a failed run: its next wake-up or schedule tries again.
+    log "no agent quota: ${run_label:-bot} run skipped"
+    exit 0
+  fi
   report_bot_run
   exit "$run_code"
 fi
@@ -552,6 +570,8 @@ fi
 log "$task_key -> $agent in $run_dir on $branch (repo $workspace)"
 run_agent
 code=$run_code
+# Nothing ran, so there is nothing to commit or push.
+if $quota_skipped; then exit "$code"; fi
 
 if [ -n "$(git ls-files -u)" ] || git rev-parse -q --verify MERGE_HEAD >/dev/null; then
   log "Unfinished merge on $branch. Keeping the clone without staging or pushing it."

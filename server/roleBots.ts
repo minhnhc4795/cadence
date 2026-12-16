@@ -23,17 +23,29 @@ export function nextRole(before: Task | null, task: Task, auditPassed = false): 
   }
 }
 
-export function createRoleBots(store: Pick<WorkspaceStore, 'findProject' | 'listChildren' | 'listTasks'>) {
+export function createRoleBots(
+  store: Pick<WorkspaceStore, 'findProject' | 'listChildren' | 'listTasks'>,
+  /** Until when the worker has no agent quota (ms epoch), 0 when it has some. */
+  quotaPausedUntil: () => number = () => 0,
+) {
   const base = process.env.N8N_ROLE_BOTS_URL?.trim().replace(/\/+$/, '');
   const token = process.env.N8N_ROLE_BOTS_TOKEN?.trim();
   const projects = new Set(process.env.N8N_ROLE_BOTS_PROJECTS?.toUpperCase().split(',').map(key => key.trim()));
   const pending = new Set<string>();
+  // Wake-ups held while the worker has no quota: a bot started then would only wait or fail.
+  const deferred = new Map<string, { projectId: string; role: Role; taskKey?: string }>();
 
   // Each role scans its project. Batch bursts of changes, but allow another wake-up
   // while the worker is running so a ticket arriving after its scan isn't lost.
   function wake(projectId: string, role: Role, taskKey?: string) {
     if (!base || !token) return;
     const key = projectId + '/' + role;
+    // 'release' packs files on the worker and starts no agent CLI.
+    if (role !== 'release' && quotaPausedUntil() > Date.now()) {
+      if (!deferred.has(key)) console.log('No agent quota: holding role wake-up', key);
+      deferred.set(key, { projectId, role, taskKey });
+      return;
+    }
     if (pending.has(key)) return;
     pending.add(key);
     setTimeout(async () => {
@@ -78,8 +90,16 @@ export function createRoleBots(store: Pick<WorkspaceStore, 'findProject' | 'list
     }
   }
 
+  /** Sends the wake-ups held for quota, once each, when the worker has quota again. */
+  function resume() {
+    if (!deferred.size || quotaPausedUntil() > Date.now()) return;
+    const held = [...deferred.values()];
+    deferred.clear();
+    for (const w of held) wake(w.projectId, w.role, w.taskKey);
+  }
+
   /** Whether role webhooks are configured for this project key. */
   const canWake = (projectKey: string) => Boolean(base && token && projects.has(projectKey.toUpperCase()));
 
-  return { changed, wake, canWake };
+  return { changed, wake, canWake, resume };
 }

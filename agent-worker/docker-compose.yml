@@ -35,6 +35,10 @@ services:
       CADENCE_ORCHESTRATE_AGY_MODEL: ${CADENCE_ORCHESTRATE_AGY_MODEL:-gemini-4-neon-high}
       CADENCE_ORCHESTRATE_AGY_SUBAGENT_MODEL: ${CADENCE_ORCHESTRATE_AGY_SUBAGENT_MODEL:-flash}
       CADENCE_LOCK_WAIT: ${CADENCE_LOCK_WAIT:-3600}
+      # Seconds a run waits when codex and agy are both out of quota (0: give up at once, Cadence re-queues).
+      CADENCE_QUOTA_WAIT: ${CADENCE_QUOTA_WAIT:-0}
+      # Remaining % below which a quota window counts as exhausted.
+      CADENCE_MIN_QUOTA: ${CADENCE_MIN_QUOTA:-1}
       # clone: each task in its own clone on branch agent/<KEY>, runs in parallel. shared: one at a time in /workspace.
       CADENCE_ISOLATION: ${CADENCE_ISOLATION:-clone}
       CADENCE_RUNS_DIR: /runs
