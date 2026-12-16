@@ -3,7 +3,8 @@ import { createInterface } from 'node:readline';
 import { createServer } from 'node:http';
 import { promisify } from 'node:util';
 import { pathToFileURL } from 'node:url';
-import { clis, listAccounts, realHome } from './accounts.mjs';
+import { clis, listAccounts, loginState, realHome } from './accounts.mjs';
+import { startRemote } from './remote.mjs';
 
 const cwd = realHome;
 const percent = n => Number.isFinite(n) && n >= 0 && n <= 100 ? Math.round(n * 100) / 100 : null;
@@ -58,16 +59,15 @@ async function agy(env) {
   return agyWindows(JSON.parse(stdout).command.data.groups, process.env.AGY_ARGS || '');
 }
 
-// true or false when the CLI answers, null when it cannot tell (a timeout, a missing CLI).
-async function loggedIn(cli, env) {
-  const args = cli === 'codex' ? ['login', 'status'] : ['login', '--status'];
-  try {
-    await promisify(execFile)(cli, args, { cwd, env, timeout: 15000 });
-    return true;
-  } catch (e) {
-    return Number.isInteger(e?.code) ? false : null;
-  }
-}
+// The quota readers. Claude Code and Grok Build have no command that reports remaining quota:
+// their accounts are balanced by active runs and paused when a run is refused for quota.
+const probes = { codex, agy };
+
+// The CLIs a run may be moved between. A run on a CLI outside the pool stays on that CLI and only
+// picks among its accounts; Claude Code is outside by default, as it always was.
+export const pool = (process.env.CADENCE_BALANCE_CLIS || 'codex,agy').split(',').map(s => s.trim()).filter(c => clis.includes(c));
+const candidates = (accounts, preferred) =>
+  accounts.filter(a => (pool.includes(preferred) ? pool.includes(a.cli) : a.cli === preferred));
 
 // Below this remaining percentage a window counts as exhausted.
 const minQuota = Number(process.env.CADENCE_MIN_QUOTA ?? 1);
@@ -107,7 +107,7 @@ export function eligible(a, context = {}, now = Date.now()) {
 // ties favour the requested CLI, then the default account.
 export function choose(accounts, preferred, exclude = [], context = {}, now = Date.now()) {
   let best = null, bestKey = null;
-  for (const a of accounts) {
+  for (const a of candidates(accounts, preferred)) {
     if (exclude.includes(a.key) || exclude.includes(a.cli) || !eligible(a, context, now) || pausedUntil(a, now) > now) continue;
     const values = [a.short, a.week].map(w => w?.remaining).filter(Number.isFinite);
     const rank = values.length ? Math.min(...values) / (1 + a.active) : -a.active;
@@ -119,8 +119,8 @@ export function choose(accounts, preferred, exclude = [], context = {}, now = Da
 }
 
 // The earliest time an account (not excluded, usable for this run) is expected to take work again.
-export function nextFree(accounts, exclude = [], context = {}, now = Date.now()) {
-  const times = accounts.filter(a => !exclude.includes(a.key) && !exclude.includes(a.cli) && a.enabled && a.loggedIn !== false &&
+export function nextFree(accounts, exclude = [], context = {}, now = Date.now(), preferred = pool[0]) {
+  const times = candidates(accounts, preferred).filter(a => !exclude.includes(a.key) && !exclude.includes(a.cli) && a.enabled && a.loggedIn !== false &&
       eligible({ ...a, active: 0 }, context, now))
     .map(a => Math.max(pausedUntil(a, now), a.maxJobs > 0 && a.active >= a.maxJobs ? now + 30000 : 0));
   return times.length ? Math.min(...times) : now + retryMs;
@@ -163,7 +163,9 @@ function monitor() {
 
   function report(accounts = snapshot()) {
     const result = {};
-    for (const cli of clis) result[cli] = summarize(accounts, cli);
+    // A CLI that is not installed is left out, so Cadence never waits on it.
+    for (const cli of clis) if (cli === 'codex' || cli === 'agy' || accounts.some(a => a.cli === cli)) result[cli] = summarize(accounts, cli);
+    result.pool = pool;
     result.accounts = accounts.map(({ env, key, ...a }) => a);
     return result;
   }
@@ -184,12 +186,12 @@ function monitor() {
     registry = listAccounts();
     await Promise.all(registry.filter(a => a.enabled).map(async a => {
       const env = { ...process.env, ...a.env };
-      const signedIn = await loggedIn(a.cli, env);
+      const signedIn = await loginState(a.cli, a.name);
       // The default account may run on an API key with no login: only named accounts are dropped.
       login.set(a.key, a.name === 'default' && signedIn === false ? null : signedIn);
-      if (signedIn === false) return;
+      if (signedIn === false || !probes[a.cli]) return;
       try {
-        const windows = await (a.cli === 'codex' ? codex(env) : agy(env));
+        const windows = await probes[a.cli](env);
         quota.set(a.key, { ...windows, checkedAt: Date.now() });
       } catch { console.warn('Quota unavailable for', a.key); }
     }));
@@ -198,6 +200,8 @@ function monitor() {
 
   const ready = refresh();
   setInterval(refresh, 60000);
+  // Account changes from the board: a new or changed account shows up in the next report at once.
+  startRemote({ refresh, reload: () => { registry = listAccounts(); return publish(); } });
   createServer(async (req, res) => {
     const url = new URL(req.url, 'http://localhost');
     const pid = Number(url.searchParams.get('pid'));
@@ -215,7 +219,7 @@ function monitor() {
       const pick = held ?? choose(current, cli, exclude, context)?.key;
       if (pick) jobs.set(pid, pick);
       // "codex work": run codex on that account. "wait <ms epoch>": no account can take work before then.
-      res.end(pick ? pick.replace('/', ' ') : 'wait ' + nextFree(current, exclude, context));
+      res.end(pick ? pick.replace('/', ' ') : 'wait ' + nextFree(current, exclude, context, Date.now(), cli));
     } else if (url.pathname === '/release') {
       const key = cli + '/' + (url.searchParams.get('account') || 'default');
       if (jobs.get(pid) === key) {

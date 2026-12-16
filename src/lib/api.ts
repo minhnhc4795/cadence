@@ -1,5 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
+  AccountJob,
+  AccountJobAction,
+  AccountSettings,
+  AgentAccountsState,
   AgentCapacity,
   AgentCliKind,
   ApiTokenPublic,
@@ -50,6 +54,16 @@ export const workspaceApi = {
       body: JSON.stringify({ passcode }),
     }),
   getCapacity: () => apiFetch<AgentCapacity | null>('/api/workspace/agent-capacity'),
+  getAgentAccounts: () => apiFetch<AgentAccountsState>('/api/workspace/agent-accounts'),
+  startAccountJob: (payload: { action: AccountJobAction; cli: AgentCliKind; name: string; settings?: AccountSettings }) =>
+    apiFetch<{ job: AccountJob }>('/api/workspace/agent-accounts/jobs', { method: 'POST', body: JSON.stringify(payload) }),
+  sendAccountCode: (jobId: string, code: string) =>
+    apiFetch<{ job: AccountJob }>(`/api/workspace/agent-accounts/jobs/${encodeURIComponent(jobId)}/code`, {
+      method: 'POST',
+      body: JSON.stringify({ code }),
+    }),
+  cancelAccountJob: (jobId: string) =>
+    apiFetch<{ job: AccountJob }>(`/api/workspace/agent-accounts/jobs/${encodeURIComponent(jobId)}/cancel`, { method: 'POST' }),
   getState: () => apiFetch<WorkspaceState>('/api/workspace/state'),
   createProject: (payload: { key: string; name: string; description?: string; repoPath?: string }) =>
     apiFetch<{ project: Project }>('/api/workspace/projects', {

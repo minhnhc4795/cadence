@@ -13,6 +13,8 @@ services:
         RUST_TOOLCHAIN: ${RUST_TOOLCHAIN:-stable}
         # msedge (Edge + Xvfb for Playwright), or none.
         BROWSER: ${BROWSER:-msedge}
+        # Grok Build channel: stable, alpha, enterprise, or none to leave it out.
+        GROK: ${GROK:-stable}
     container_name: cadence-agent-worker
     hostname: cadence-agent-worker
     init: true
@@ -27,7 +29,11 @@ services:
       CODEX_ARGS: ${CODEX_ARGS:-}
       CLAUDE_ARGS: ${CLAUDE_ARGS:-}
       AGY_ARGS: ${AGY_ARGS:-}
+      GROK_ARGS: ${GROK_ARGS:-}
       CADENCE_BALANCE: ${CADENCE_BALANCE:-true}
+      # The CLIs a run may be moved between by quota. Claude Code and Grok Build balance across their
+      # own accounts only, unless listed here (e.g. codex,agy,claude-code,grok).
+      CADENCE_BALANCE_CLIS: ${CADENCE_BALANCE_CLIS:-codex,agy}
       # Tasks labelled orchestrate: main agent model, and the model its subagents run on.
       CADENCE_ORCHESTRATE_CODEX_MODEL: ${CADENCE_ORCHESTRATE_CODEX_MODEL:-gpt-6.3-astra}
       CADENCE_ORCHESTRATE_CODEX_EFFORT: ${CADENCE_ORCHESTRATE_CODEX_EFFORT:-medium}
@@ -52,6 +58,7 @@ services:
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      XAI_API_KEY: ${XAI_API_KEY:-}
       GIT_USER_NAME: ${GIT_USER_NAME:-Cadence Agent}
       GIT_USER_EMAIL: ${GIT_USER_EMAIL:-agent@cadence.local}
     volumes:

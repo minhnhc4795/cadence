@@ -3,6 +3,7 @@ import { Check, Copy, ExternalLink, Play, Trash2, X } from 'lucide-react';
 import { buildCliCommand } from '../shared/agentCommands.ts';
 import {
   AGENT_CLI_LABELS,
+  AGENT_CLIS,
   formatCost,
   formatDuration,
   formatTokens,
@@ -465,9 +466,11 @@ export function TaskDrawer({
                   aria-label="Choose CLI agent binary"
                   className="rounded border border-slate-200 bg-white px-2 py-1 text-xs text-slate-700 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200"
                 >
-                  <option value="codex">Codex CLI</option>
-                  <option value="claude-code">Claude Code</option>
-                  <option value="agy">Agy CLI</option>
+                  {AGENT_CLIS.map((cli) => (
+                    <option key={cli} value={cli}>
+                      {AGENT_CLI_LABELS[cli]}
+                    </option>
+                  ))}
                 </select>
                 <button
                   type="button"

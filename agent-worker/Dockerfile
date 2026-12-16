@@ -1,4 +1,4 @@
-# Cadence agent worker: sshd plus the agent CLIs (Codex, Claude Code, Antigravity `agy`), working on the repo mounted at /workspace.
+# Cadence agent worker: sshd plus the agent CLIs (Codex, Claude Code, Antigravity `agy`, Grok Build `grok`), working on the repo mounted at /workspace.
 # n8n reaches it over SSH (the SSH node) and runs `cadence-run <agentCli> <taskKey>`.
 FROM oven/bun:1.4.5 AS bun
 
@@ -54,6 +54,20 @@ RUN curl -fsSL https://antigravity.google/cli/install.sh -o /tmp/agy-install.sh 
  && rm -rf /tmp/agy-install.sh /tmp/agy-home \
  && agy --version
 
+# Grok Build (grok), from xAI's installer; GROK is its channel (stable, alpha, enterprise) or none to
+# leave it out. The installer links grok to the binary it downloads under $HOME/.grok, so it installs
+# into /opt/grok, readable by every user; runs pass --no-auto-update. It also links the old Cursor
+# name `agent`, which is dropped here: it would read like the agent user.
+ARG GROK=stable
+RUN if [ "$GROK" != "none" ]; then \
+      curl -fsSL https://x.ai/cli/install.sh -o /tmp/grok-install.sh \
+      && HOME=/opt/grok GROK_CHANNEL="$GROK" GROK_BIN_DIR=/usr/local/bin bash /tmp/grok-install.sh \
+      && rm -f /tmp/grok-install.sh \
+      && if [ -L /usr/local/bin/agent ]; then rm -f /usr/local/bin/agent; fi \
+      && chmod -R a+rX /opt/grok \
+      && grok --version; \
+    fi
+
 # The image's uid 1000 user becomes `agent`. '*' keeps it unable to use a password but not
 # "locked", which sshd would reject even for key logins.
 RUN usermod -l agent -d /home/agent -m node \
@@ -63,7 +77,7 @@ RUN usermod -l agent -d /home/agent -m node \
 
 COPY sshd_config /etc/ssh/sshd_config
 COPY entrypoint.sh /usr/local/bin/entrypoint.sh
-COPY cadence-run cadence-pack cadence-mcp-setup capacity.mjs accounts.mjs cadence-auth.mjs /usr/local/bin/
+COPY cadence-run cadence-pack cadence-mcp-setup capacity.mjs accounts.mjs remote.mjs cadence-auth.mjs /usr/local/bin/
 # Scripts may have been checked out with CRLF on Windows.
 RUN sed -i 's/\r$//' /usr/local/bin/entrypoint.sh /usr/local/bin/cadence-auth.mjs /usr/local/bin/cadence-run /usr/local/bin/cadence-pack /usr/local/bin/cadence-mcp-setup /etc/ssh/sshd_config \
  && chmod 755 /usr/local/bin/entrypoint.sh /usr/local/bin/cadence-run /usr/local/bin/cadence-pack /usr/local/bin/cadence-mcp-setup /usr/local/bin/cadence-auth.mjs \

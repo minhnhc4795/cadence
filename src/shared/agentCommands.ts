@@ -74,6 +74,8 @@ export function buildCliCommand(agentCli: AgentCliKind, task: Task, baseUrl: str
       return `claude -p "${safePrompt}" --allowedTools "Bash,Edit,Read,Write" && ${statusCallback}`;
     case 'agy':
       return `agy -p "${safePrompt}" --dangerously-skip-permissions && ${statusCallback}`;
+    case 'grok':
+      return `grok -p "${safePrompt}" --always-approve --no-auto-update && ${statusCallback}`;
   }
 }
 

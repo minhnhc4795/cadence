@@ -91,6 +91,10 @@ export const BOT_ROLES: readonly { id: BotRole; label: string }[] = [
 
 export const BOT_ROLE_IDS = BOT_ROLES.map((r) => r.id) as [BotRole, ...BotRole[]];
 
+/** What a worker account can be limited to (cadence-auth roles=...): Dev ticket runs and the role bots. */
+export const ACCOUNT_ROLES: readonly { id: string; label: string }[] = [{ id: 'dev', label: 'Dev runs' }, ...BOT_ROLES];
+export const ACCOUNT_NAME_PATTERN = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+
 export const BOT_ROLE_LABELS = Object.fromEntries(BOT_ROLES.map((r) => [r.id, r.label])) as Record<
   BotRole,
   string
@@ -374,7 +378,13 @@ export function quotaPausedUntil(
   agentCli: AgentCliKind | undefined = 'codex',
   now = Date.now()
 ): number {
-  if (!capacity || agentCli === 'claude-code' || now - reportedAt > CAPACITY_STALE_MS) return 0;
-  const until = Math.min(capacity.codex.blockedUntil, capacity.agy.blockedUntil);
+  if (!capacity || now - reportedAt > CAPACITY_STALE_MS) return 0;
+  // A run can move between the CLIs of the pool, so it waits only while all of them are paused.
+  // A CLI outside it waits while its own accounts are; one the worker does not report never waits.
+  const pool = capacity.pool ?? ['codex', 'agy'];
+  const clis = pool.includes(agentCli) ? pool : [agentCli];
+  const times = clis.map((cli) => capacity[cli as keyof AgentCapacity] as { blockedUntil?: number } | undefined);
+  if (times.some((q) => !q)) return 0;
+  const until = Math.min(...times.map((q) => q?.blockedUntil ?? 0));
   return until > now ? until : 0;
 }

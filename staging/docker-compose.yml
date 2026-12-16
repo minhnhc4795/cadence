@@ -170,6 +170,8 @@ services:
       args:
         RUST_TOOLCHAIN: none
         BROWSER: none
+        # Grok Build is left out of staging unless asked for: STAGING_GROK=stable.
+        GROK: ${STAGING_GROK:-none}
     hostname: cadence-staging-worker
     init: true
     depends_on:

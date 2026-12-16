@@ -8,7 +8,9 @@ import express, { type NextFunction, type Request, type RequestHandler, type Res
 import { WebSocket, WebSocketServer } from 'ws';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { createCadenceMcpServer } from './server/mcp.ts';
+import { registerWorkerAccountRoutes } from './server/workerAccounts.ts';
 import { buildAgentPrompt, buildCliCommand, buildN8nWorkflowJson } from './src/shared/agentCommands.ts';
+import { AGENT_CLIS } from './src/shared/usage.ts';
 import type {
   AccountCapacity,
   AgentCapacity,
@@ -71,7 +73,7 @@ const VALID_TYPES = new Set<TaskType>(['story', 'bug', 'task', 'chore', 'epic'])
 /** A ticket's description; an epic carries the PO's vision, scope and success criteria, so it may be longer. */
 const MAX_DESCRIPTION = 2000;
 const MAX_EPIC_DESCRIPTION = 8000;
-const VALID_AGENTS = new Set<AgentCliKind>(['codex', 'claude-code', 'agy']);
+const VALID_AGENTS = new Set<AgentCliKind>(AGENT_CLIS);
 const VALID_PIPELINE_STATES = new Set<PipelineState>([
   'idle',
   'queued',
@@ -453,7 +455,7 @@ async function startServer() {
     const names = (v: unknown) => Array.isArray(v)
       ? v.filter((s): s is string => typeof s === 'string' && /^[a-z0-9_-]{1,40}$/.test(s)).slice(0, 50) : [];
     const accounts: AccountCapacity[] = (Array.isArray(req.body?.accounts) ? req.body.accounts : [])
-      .filter((a: any) => (a?.cli === 'codex' || a?.cli === 'agy') && typeof a.name === 'string' && /^[a-z0-9][a-z0-9_-]{0,31}$/.test(a.name))
+      .filter((a: any) => VALID_AGENTS.has(a?.cli) && typeof a.name === 'string' && /^[a-z0-9][a-z0-9_-]{0,31}$/.test(a.name))
       .slice(0, 100)
       .map((a: any) => ({
         ...readCli(a), cli: a.cli, name: a.name, enabled: a.enabled !== false,
@@ -462,13 +464,25 @@ async function startServer() {
         maxJobs: Number.isSafeInteger(a.maxJobs) && a.maxJobs >= 0 && a.maxJobs < 1000 ? a.maxJobs : 0,
         projects: names(a.projects), roles: names(a.roles),
       }));
-    capacity = { codex: readCli(req.body?.codex), agy: readCli(req.body?.agy), ...(accounts.length ? { accounts } : {}) };
+    // Claude Code and Grok Build come from workers with multi-account support only.
+    const extra = Object.fromEntries((['claude-code', 'grok'] as const).filter((cli) => req.body?.[cli]).map((cli) => [cli, readCli(req.body[cli])]));
+    const pool = Array.isArray(req.body?.pool) ? [...new Set(req.body.pool.filter((c: unknown) => VALID_AGENTS.has(c as AgentCliKind)))] as AgentCliKind[] : [];
+    capacity = {
+      codex: readCli(req.body?.codex), agy: readCli(req.body?.agy), ...extra,
+      ...(accounts.length ? { accounts } : {}), ...(pool.length ? { pool } : {}),
+    };
     capacityAt = Date.now();
     res.sendStatus(204);
     onCapacity();
   });
   app.get('/api/workspace/agent-capacity', requireWorkspaceAccess, (_req, res) => {
     res.set('Cache-Control', 'no-store').json(capacity);
+  });
+  // Worker accounts (Agent Accounts page): logins and settings, carried out by the worker.
+  registerWorkerAccountRoutes(app, {
+    requireWorkspaceAccess,
+    requireExternalAgentAuth,
+    capacity: () => ({ capacity, reportedAt: capacityAt }),
   });
   // The same snapshot for the SM bot, which plans dispatch around the worker's remaining quota.
   app.get('/api/v1/agent-capacity', requireExternalAgentAuth, (_req, res) => {
@@ -513,7 +527,7 @@ async function startServer() {
       service: 'Cadence Agent & n8n API',
       baseUrl: `${base}/api/v1`,
       authentication: 'Authorization: Bearer <AGENT_API_TOKEN>',
-      supportedAgentClis: ['codex', 'claude-code', 'agy'],
+      supportedAgentClis: AGENT_CLIS,
       projects:
         'Sprints and tasks belong to a project. Pass "project" (key such as CAD, or id) in the body or query. It may be omitted while the workspace has a single project.',
       endpoints: [
@@ -531,6 +545,8 @@ async function startServer() {
         { method: 'GET', path: '/api/v1/projects/:ref/release-pack', description: 'Worker: the lockers of a project whose release a human requested, as Markdown files for the bundle' },
         { method: 'POST', path: '/api/v1/projects/:ref/release-complete', description: 'Worker: the bundle is written (bundle, sha256, commit); archives the lockers and the project' },
         { method: 'GET', path: '/api/v1/agent-capacity', description: 'Remaining quota of the worker CLIs (codex, agy): 5-hour and weekly windows, active runs, paused until' },
+        { method: 'GET', path: '/api/v1/agent-accounts/commands?wait=25', description: 'Agent worker only: long-poll for account changes asked for on the Agent Accounts page' },
+        { method: 'POST', path: '/api/v1/agent-accounts/jobs/:id', description: 'Agent worker only: report an account change (state, sign-in URL, one-time code, message)' },
         { method: 'POST', path: '/api/v1/tasks', description: 'Create a backlog or sprint task in a project (epic: key of its epic)' },
         { method: 'PATCH', path: '/api/v1/tasks/:idOrKey', description: 'Update any task fields' },
         { method: 'PATCH', path: '/api/v1/tasks/:idOrKey/status', description: 'Fast status update for CLI agents' },

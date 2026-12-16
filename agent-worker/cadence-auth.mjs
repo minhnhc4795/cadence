@@ -4,23 +4,24 @@
 //   docker exec -it -u agent cadence-agent-worker cadence-auth login codex work
 //   docker exec -it -u agent cadence-agent-worker cadence-auth status
 //
-//   login   <codex|agy> <name> [--api-key]   sign an account in (creates it), then register the Cadence MCP server
-//   logout  <codex|agy> <name>               sign out, keep the account's settings
-//   remove  <codex|agy> <name>               sign out and delete the account (not "default")
-//   enable | disable <codex|agy> <name>      take the account in or out of the balancing
-//   set     <codex|agy> <name> key=value...  priority=N  max-jobs=N (0: no limit)
+//   <cli> is codex, agy, claude (Claude Code) or grok (Grok Build).
+//   login   <cli> <name> [--api-key]         sign an account in (creates it), then register the Cadence MCP server
+//   logout  <cli> <name>                     sign out, keep the account's settings
+//   remove  <cli> <name>                     sign out and delete the account (not "default")
+//   enable | disable <cli> <name>            take the account in or out of the balancing
+//   set     <cli> <name> key=value...        priority=N  max-jobs=N (0: no limit)
 //                                            projects=KEY,KEY  roles=dev,sm,...  (empty: all)
 //   list                                     the accounts and their settings
 //   status                                   the accounts with login, quota and active runs
 //
 // Credentials stay in the account's folder on the worker; Cadence only sees the capacity report.
 import { spawnSync } from 'node:child_process';
-import { existsSync, readFileSync, copyFileSync, rmSync } from 'node:fs';
-import { join } from 'node:path';
-import { accountEnv, accountHome, accountsRoot, clis, createHome, listAccounts, readSettings, realHome, validName, writeSettings } from './accounts.mjs';
+import { readFileSync } from 'node:fs';
+import { accountEnv, accountExists, clis, deleteAccount, listAccounts, loginState, prepareAccount, readSettings, realHome, specs, validName, writeSettings } from './accounts.mjs';
 
 const roles = ['dev', 'po', 'ba', 'sm', 'bug-police', 'qc', 'tech-lead'];
-const [command, cli, name, ...rest] = process.argv.slice(2);
+const [command, cliArg, name, ...rest] = process.argv.slice(2);
+const cli = cliArg === 'claude' ? 'claude-code' : cliArg;
 
 function fail(message, code = 64) {
   console.error('cadence-auth: ' + message);
@@ -33,15 +34,14 @@ function run(file, args, name, options = {}) {
 }
 
 function needAccount({ existing = true } = {}) {
-  if (!clis.includes(cli)) fail('the CLI must be codex or agy');
+  if (!clis.includes(cli)) fail('the CLI must be codex, agy, claude or grok');
   if (!validName(name)) fail('an account name is 1-32 characters: a-z, 0-9, - and _, starting with a letter or digit');
-  if (existing && name !== 'default' && !existsSync(accountHome(cli, name))) fail(`no account ${cli}/${name} (cadence-auth list)`, 66);
+  if (existing && !accountExists(cli, name)) fail(`no account ${cli}/${name} (cadence-auth list)`, 66);
 }
 
-function signedIn(cli, name) {
-  const args = cli === 'codex' ? ['login', 'status'] : ['login', '--status'];
-  const result = spawnSync(cli, args, { stdio: 'ignore', cwd: realHome, env: { ...process.env, ...accountEnv(cli, name) }, timeout: 20000 });
-  return result.status === 0 ? 'yes' : result.status === 1 ? 'no' : '?';
+async function signedIn(cli, name) {
+  const state = await loginState(cli, name, 20000);
+  return state === true ? 'yes' : state === false ? 'no' : '?';
 }
 
 function table(rows) {
@@ -66,19 +66,10 @@ if (process.getuid?.() === 0) fail('run as the agent user: docker exec -it -u ag
 switch (command) {
   case 'login': {
     needAccount({ existing: false });
-    const fresh = name !== 'default' && !existsSync(accountHome(cli, name));
-    const home = name === 'default' ? realHome : createHome(cli, name);
-    // A new Codex account starts from the default account's config (model, approvals), not its login.
-    const config = join(realHome, '.codex', 'config.toml');
-    if (cli === 'codex' && fresh && existsSync(config)) copyFileSync(config, join(home, '.codex', 'config.toml'));
-    if (!existsSync(join(accountsRoot, cli, name, 'settings.json'))) writeSettings(cli, name, readSettings(cli, name));
-    let status;
-    if (cli === 'codex') {
-      const apiKey = rest.includes('--api-key');
-      status = run('codex', apiKey ? ['login', '--with-api-key'] : ['login', '--device-auth'], name, apiKey ? { stdio: ['inherit', 'inherit', 'inherit'] } : {});
-    } else {
-      status = run('agy', ['login', '--no-browser'], name);
-    }
+    prepareAccount(cli, name);
+    // Codex alone takes an API key on stdin here; the others read theirs from the environment.
+    const args = cli === 'codex' && rest.includes('--api-key') ? ['login', '--with-api-key'] : specs[cli].login;
+    const status = run(specs[cli].bin, args, name);
     if (status !== 0) fail(`${cli} login for ${name} failed (exit ${status})`, status);
     if (process.env.CADENCE_MCP !== 'false') run('/usr/local/bin/cadence-mcp-setup', [cli, name], name, { env: process.env });
     console.log(`cadence-auth: ${cli}/${name} signed in. The capacity monitor picks it up within a minute.`);
@@ -86,13 +77,13 @@ switch (command) {
   }
   case 'logout': {
     needAccount();
-    process.exit(run(cli, ['logout'], name));
+    process.exit(run(specs[cli].bin, specs[cli].logout, name));
   }
   case 'remove': {
     needAccount();
     if (name === 'default') fail('the default account cannot be removed; use logout or disable');
-    run(cli, ['logout'], name);
-    rmSync(join(accountsRoot, cli, name), { recursive: true, force: true });
+    run(specs[cli].bin, specs[cli].logout, name);
+    deleteAccount(cli, name);
     console.log(`cadence-auth: ${cli}/${name} removed`);
     break;
   }
@@ -134,7 +125,7 @@ switch (command) {
     for (const a of listAccounts()) {
       const m = live?.find(x => x.cli === a.cli && x.name === a.name);
       const state = !a.enabled ? 'disabled' : m?.loggedIn === false ? 'signed out' : m?.blockedUntil > now ? 'paused until ' + new Date(m.blockedUntil).toISOString().slice(0, 16) + 'Z' : 'ready';
-      rows.push([a.key, a.enabled ? 'yes' : 'no', signedIn(a.cli, a.name), percent(m?.short), percent(m?.week), m?.active ?? '-', state]);
+      rows.push([a.key, a.enabled ? 'yes' : 'no', await signedIn(a.cli, a.name), percent(m?.short), percent(m?.week), m?.active ?? '-', state]);
     }
     table(rows);
     if (!live) console.log('\nThe capacity monitor is not running (CADENCE_BALANCE=false?): no quota shown.');

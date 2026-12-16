@@ -1,6 +1,8 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import type { TeamMember } from '../src/shared/types.ts';
+import type { AgentCliKind } from '../src/shared/types.ts';
+import { AGENT_CLIS } from '../src/shared/usage.ts';
 import {
   BOT_ROLE_IDS,
   EPIC_STATES,
@@ -41,7 +43,7 @@ const epicState = z
   .describe('Epic lifecycle: ' + EPIC_STATES.map((s) => `${s.id} (${s.description} Next: ${s.handledBy}.)`).join('; '));
 const priority = z.enum(['low', 'medium', 'high', 'urgent']);
 const taskType = z.enum(['story', 'bug', 'task', 'chore']);
-const agentCli = z.enum(['codex', 'claude-code', 'agy']);
+const agentCli = z.enum(AGENT_CLIS as [AgentCliKind, ...AgentCliKind[]]);
 const pipelineState = z.enum(['idle', 'queued', 'claimed', 'running', 'completed', 'failed']);
 const date = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Use YYYY-MM-DD');
 
