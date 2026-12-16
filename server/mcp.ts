@@ -575,5 +575,27 @@ export function createCadenceMcpServer(ctx: CadenceMcpContext): McpServer {
     () => run(() => api('GET', '/agent-capacity'))
   );
 
+  // ---- Nudging role bots (SM) ----
+  server.registerTool(
+    'cadence_wake_bot',
+    {
+      title: 'Wake a role bot',
+      description:
+        'SM only: wake a role bot whose work has waited on the board too long (Bug Police for unaudited In Review tickets, ' +
+        'QC for audited ones, Tech Lead for Ready to Merge, BA for backlog or epics to refine, PO for epics). ' +
+        'Refused (woken: false, with the reason) when the role was woken in the last 30 minutes or the worker has no quota. ' +
+        'Wake each role at most once per run.',
+      inputSchema: {
+        project: projectRef,
+        role: z.enum(['po', 'ba', 'bug-police', 'qc', 'tech-lead']),
+        reason: z.string().min(1).max(300).describe('Which tickets wait on this role and for how long, e.g. "ABP-4, ABP-9 audited 11h ago, no QC".'),
+        taskKey: z.string().max(64).optional().describe('The ticket that has waited longest.'),
+      },
+      annotations: write,
+    },
+    ({ project, role, ...body }) =>
+      run(() => api('POST', `/projects/${encodeURIComponent(project)}/bots/${role}/wake`, { body }))
+  );
+
   return server;
 }

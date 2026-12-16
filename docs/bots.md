@@ -1,6 +1,6 @@
 # Role bots: PO, BA, SM, Bug Police, QC, Tech Lead
 
-Cadence wakes the next role through a project-specific n8n webhook when work changes. The PO, BA and SM also run on a schedule, so their routine work (research, business analysis, coordination) happens even when the board is quiet. Platform bots can also run manually or on a schedule. The Dev runner is not one of them: it is the dispatch workflow ([agent-setup.md](agent-setup.md), step 6) and runs a task as soon as it reaches In Progress.
+Cadence wakes the next role through a project-specific n8n webhook when work changes. The PO, BA, SM and QC also run on a schedule, so their routine work (research, business analysis, coordination) happens even when the board is quiet. Platform bots can also run manually or on a schedule. The Dev runner is not one of them: it is the dispatch workflow ([agent-setup.md](agent-setup.md), step 6) and runs a task as soon as it reaches In Progress.
 
 **Bots are per project.** A new project has no bots until you create them. Its tickets then stay where they are; this is the most common reason for "the workflow does not run".
 
@@ -8,10 +8,14 @@ Cadence wakes the next role through a project-specific n8n webhook when work cha
 | --- | --- | --- | --- | --- | --- |
 | PO | new idea, or all stories of an epic delivered | weekdays 07:30 | epics, its locker, the web (comparable products) | epic vision, `idea` → `proposed` / `rejected` (duplicate), new `proposed` epics from research, `active` → `done`, its locker | [po.md](bots/prompts/po.md) |
 | BA | epic approved, or ticket enters backlog | weekdays 09:00 | `active` epics, `backlog`, `ready`, both lockers, the web (real-world use cases) | stories under epics, descriptions with use case, AC and TDD, labels, `backlog` → `ready`, its locker | [ba.md](bots/prompts/ba.md) |
-| SM | ready, sprint start, freed WIP slot, or failed run | weekdays hourly 08:15–18:15 | active sprint, worker quota, agent runs | CLI assignment by quota, `ready` → `in_progress` (this dispatches the Dev runner), retries | [sm.md](bots/prompts/sm.md) |
+| SM | ready, sprint start, freed WIP slot, or failed run | weekdays hourly 08:15–18:15 | active sprint, worker quota, agent runs, tickets waiting on other bots | CLI assignment by quota, `ready` → `in_progress` (this dispatches the Dev runner), retries, wakes a bot whose tickets wait (`cadence_wake_bot`) | [sm.md](bots/prompts/sm.md) |
 | Bug Police | enters review | — | `in_review` | audit reviews and findings | [bug-police.md](bots/prompts/bug-police.md) |
-| QC | audit passes in review | — | audited `in_review` | QC reviews with CI evidence (a pass moves to `ready_to_merge`) | [qc.md](bots/prompts/qc.md) |
+| QC | audit passes in review | weekdays 18:00 | audited `in_review` | QC reviews with CI evidence (a pass moves to `ready_to_merge`) | [qc.md](bots/prompts/qc.md) |
 | Tech Lead | ready to merge | — | `ready_to_merge` | merge `--no-ff` into `sprint-<N>`, `ready_to_release` or `merge-conflict` | [tech-lead.md](bots/prompts/tech-lead.md) |
+
+**The SM chases.** A failed bot run or a lost wake-up leaves tickets where they are, and no event starts that bot again. On each hourly run the SM looks for tickets waiting on another bot (In Review or Ready to Merge for over an hour, unrefined backlog or epics for over a day) and wakes that bot with `cadence_wake_bot` (`POST /api/v1/projects/:ref/bots/:role/wake`). The server refuses a wake-up within 30 minutes of the role's last one. The SM does not wake a bot whose last two runs failed, or one that already saw the tickets and left them: it reports those for you.
+
+**An audit can finish the hand-off.** QC can pass a commit before Bug Police does, for example after an audit fail and a re-audit with no new commit. A passing audit then moves the ticket to Ready to Merge itself, since QC skips a commit it has already covered.
 
 Every prompt is [`_common.md`](bots/prompts/_common.md) followed by the role file, with `{{PROJECT}}` replaced by the project key. Change the prompts in this repo, not in the scheduler: both ways below read the files, so an edit reaches every bot of every project.
 
@@ -131,7 +135,7 @@ To prepare steps 2–3 in PowerShell, use the SSH credential ID and name from th
 .\docs\bots\build-runner-bots.ps1 -Project AM,ABP -SshCredentialId '<id>' -SshCredentialName 'Cadence Agent Worker' -Timezone Asia/Ho_Chi_Minh
 
 # Other times (cron), one schedule off, or none at all
-.\docs\bots\build-runner-bots.ps1 -Project AM -SshCredentialId '<id>' -SmCron '*/30 8-18 * * 1-5' -BaCron ''
+.\docs\bots\build-runner-bots.ps1 -Project AM -SshCredentialId '<id>' -SmCron '*/30 8-18 * * 1-5' -BaCron '' -QcCron '0 12,18 * * 1-5'
 .\docs\bots\build-runner-bots.ps1 -Project AM -SshCredentialId '<id>' -NoSchedule
 ```
 

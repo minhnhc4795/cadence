@@ -5,6 +5,12 @@ import type { WorkspaceStore } from './store.ts';
 // 'release' is not a bot: the worker packs the codebase and the PO/BA lockers (cadence-pack).
 type Role = 'po' | 'ba' | 'sm' | 'bug-police' | 'qc' | 'tech-lead' | 'release';
 
+/** Roles the SM may nudge when their work waits on the board. */
+export const NUDGE_ROLES = ['po', 'ba', 'bug-police', 'qc', 'tech-lead'] as const;
+export type NudgeRole = (typeof NUDGE_ROLES)[number];
+/** A role woken (by an event or a nudge) this recently is not nudged again: it is running or just ran. */
+const NUDGE_COOLDOWN_MS = 30 * 60 * 1000;
+
 export function nextRole(before: Task | null, task: Task, auditPassed = false): Role | undefined {
   if (task.type === 'epic') {
     if (before?.epicState === task.epicState) return;
@@ -34,6 +40,8 @@ export function createRoleBots(
   const pending = new Set<string>();
   // Wake-ups held while the worker has no quota: a bot started then would only wait or fail.
   const deferred = new Map<string, { projectId: string; role: Role; taskKey?: string }>();
+  // When each project/role was last sent a wake-up (ms epoch).
+  const lastWoken = new Map<string, number>();
 
   // Each role scans its project. Batch bursts of changes, but allow another wake-up
   // while the worker is running so a ticket arriving after its scan isn't lost.
@@ -48,6 +56,7 @@ export function createRoleBots(
     }
     if (pending.has(key)) return;
     pending.add(key);
+    lastWoken.set(key, Date.now());
     setTimeout(async () => {
       pending.delete(key);
       try {
@@ -101,5 +110,23 @@ export function createRoleBots(
   /** Whether role webhooks are configured for this project key. */
   const canWake = (projectKey: string) => Boolean(base && token && projects.has(projectKey.toUpperCase()));
 
-  return { changed, wake, canWake, resume };
+  /**
+   * The SM wakes a role whose work has waited too long. Refused while the role was woken in the last
+   * 30 minutes, so an hourly SM cannot pile runs on a bot that is still working.
+   */
+  function nudge(project: { id: string; key: string }, role: NudgeRole, taskKey?: string):
+    { woken: true } | { woken: false; reason: string; retryAfter?: number } {
+    if (!canWake(project.key)) return { woken: false, reason: `Role bots are not set up for ${project.key}.` };
+    const key = project.id + '/' + role;
+    const last = lastWoken.get(key) ?? 0;
+    if (Date.now() - last < NUDGE_COOLDOWN_MS) {
+      return { woken: false, reason: `${role} was woken at ${new Date(last).toISOString()}; it is running or just ran.`, retryAfter: last + NUDGE_COOLDOWN_MS };
+    }
+    const paused = quotaPausedUntil();
+    wake(project.id, role, taskKey);
+    if (paused > Date.now()) return { woken: false, reason: 'No agent quota: the wake-up is held until quota returns.', retryAfter: paused };
+    return { woken: true };
+  }
+
+  return { changed, wake, canWake, resume, nudge };
 }

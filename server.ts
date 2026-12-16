@@ -1,4 +1,4 @@
-import { createRoleBots } from './server/roleBots.ts';
+import { createRoleBots, NUDGE_ROLES, type NudgeRole } from './server/roleBots.ts';
 import { LOCKER_KINDS, LOCKER_ROLES, LockerError, LockerStore, MAX_LOCKER_BODY, lockerFiles } from './server/lockers.ts';
 import crypto from 'node:crypto';
 import http from 'node:http';
@@ -47,6 +47,7 @@ import {
   BOT_ROLE_IDS,
   DEFAULT_TASK_STATUS,
   EPIC_STATE_IDS,
+  BOT_ROLE_LABELS,
   EPIC_STATE_LABELS,
   MAX_LABEL_LENGTH,
   MAX_LABELS,
@@ -547,6 +548,7 @@ async function startServer() {
         { method: 'DELETE', path: '/api/v1/lockers/:id', description: 'Delete a live locker entry (query: project)' },
         { method: 'GET', path: '/api/v1/projects/:ref/release-pack', description: 'Worker: the lockers of a project whose release a human requested, as Markdown files for the bundle' },
         { method: 'POST', path: '/api/v1/projects/:ref/release-complete', description: 'Worker: the bundle is written (bundle, sha256, commit); archives the lockers and the project' },
+        { method: 'POST', path: '/api/v1/projects/:ref/bots/:role/wake', description: `SM: wake a role bot (${NUDGE_ROLES.join(', ')}) whose work waits on the board (body: reason, taskKey). Refused within 30 minutes of its last wake-up.` },
         { method: 'GET', path: '/api/v1/agent-capacity', description: 'Remaining quota of the worker CLIs (codex, agy): 5-hour and weekly windows, active runs, paused until' },
         { method: 'GET', path: '/api/v1/agent-accounts/commands?wait=25', description: 'Agent worker only: long-poll for account changes asked for on the Agent Accounts page' },
         { method: 'POST', path: '/api/v1/agent-accounts/jobs/:id', description: 'Agent worker only: report an account change (state, sign-in URL, one-time code, message)' },
@@ -975,6 +977,14 @@ async function startServer() {
         statusNote = `QC passed at ${commitSha.slice(0, 12)} but the passing audit is of ${audit.commitSha.slice(0, 12)}: the ticket stays In Review until the audit covers this commit.`;
       } else {
         patch.status = 'ready_to_merge';
+      }
+    } else if (kind === 'audit' && task.status === 'in_review') {
+      // QC may have passed this commit before the audit did (an audit fail, then a re-audit with no new
+      // commit). QC skips a commit it already covers, so the audit has to complete the hand-off.
+      const qc = (await store.latestReviews(task.id)).qc;
+      if (qc?.verdict === 'pass' && qc.commitSha && commitSha && qc.commitSha === commitSha) {
+        patch.status = 'ready_to_merge';
+        statusNote = `QC already passed at ${commitSha.slice(0, 12)}.`;
       }
     }
     if (patch.labels && patch.labels.join() === task.labels.join()) delete patch.labels;
@@ -1797,6 +1807,32 @@ async function startServer() {
     if (!task) throw new HttpError(404, `Task '${req.params.idOrKey}' not found.`);
     const [reviews, openFindings] = await Promise.all([store.listReviews({ taskId: task.id }), store.openFindings(task.id)]);
     res.json({ taskKey: task.key, count: reviews.length, openFindings, reviews });
+  }));
+
+  // The SM wakes a role bot whose work has waited on the board too long.
+  app.post('/api/v1/projects/:ref/bots/:role/wake', requireExternalAgentAuth, route(async (req, res) => {
+    const project = await store.findProject(sanitizeString(req.params.ref, 64));
+    if (!project) throw new HttpError(404, `Project '${req.params.ref}' not found.`);
+    if (project.archivedAt) throw new HttpError(409, `Project ${project.key} is released and archived.`);
+    const role = req.params.role as NudgeRole;
+    if (!(NUDGE_ROLES as readonly string[]).includes(role)) {
+      throw new HttpError(400, `role must be one of ${NUDGE_ROLES.join(', ')}.`);
+    }
+    const reason = sanitizeString(req.body?.reason, 300);
+    if (!reason) throw new HttpError(400, 'reason is required: which tickets wait on this role, and for how long.');
+    const taskKey = sanitizeString(req.body?.taskKey, 64) || undefined;
+    const result = roleBots.nudge(project, role, taskKey);
+    const actor = agentActor(req, 'SM');
+    await recordActivity({
+      projectId: project.id,
+      actorName: actor.name,
+      actorKind: actor.kind,
+      agentCli: actor.agentCli,
+      action: result.woken ? `Woke the ${BOT_ROLE_LABELS[role]} bot` : `Did not wake the ${BOT_ROLE_LABELS[role]} bot`,
+      taskKey,
+      details: result.woken ? reason : `${reason} · ${result.reason}`,
+    });
+    res.status(result.woken ? 202 : 200).json(result);
   }));
 
   app.post('/api/v1/tasks/:idOrKey/reviews', requireExternalAgentAuth, route((req, res) =>
