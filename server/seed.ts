@@ -66,6 +66,14 @@ export function createSeedData(): SeedData {
       cliKind: 'agy',
       cliBinary: 'agy',
     },
+    {
+      id: 'agent-grok',
+      name: 'Grok Build',
+      role: 'Coding Agent',
+      kind: 'agent',
+      cliKind: 'grok',
+      cliBinary: 'grok',
+    },
   ];
 
   const sprints: Sprint[] = [

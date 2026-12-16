@@ -170,6 +170,30 @@ When codex and agy are both paused, nothing waits on the worker:
 
 `CADENCE_QUOTA_WAIT` (seconds, default 0) makes a run wait for quota on the worker instead, checking every 30 seconds. Claude Code runs are never held. The worker reports the final CLI in `CADENCE_USAGE`. The historical charts count Dev runs, while the quota panel includes active role bots.
 
+### Several accounts per CLI
+
+The worker can hold more than one login for Codex, agy, Claude Code (`claude`) and Grok Build (`grok`). Each account has its own folder under `~/.cadence-accounts/<cli>/<name>/` on the `agent_home` volume, so logins survive rebuilds. Codex runs it with `CODEX_HOME`, Claude Code with `CLAUDE_CONFIG_DIR`, and agy and Grok Build with `HOME` pointing there. The CLI's existing login is the account `default`. With no other account, nothing changes.
+
+```bash
+docker exec -it -u agent cadence-agent-worker cadence-auth login codex work      # device code
+docker exec -it -u agent cadence-agent-worker cadence-auth login agy team-02     # sign-in URL, paste the code
+docker exec -it -u agent cadence-agent-worker cadence-auth status                # login, quota, active runs
+docker exec -u agent cadence-agent-worker cadence-auth set codex work priority=1 max-jobs=2
+docker exec -u agent cadence-agent-worker cadence-auth set agy team-02 projects=CAD roles=dev,qc
+docker exec -u agent cadence-agent-worker cadence-auth disable codex default
+docker exec -u agent cadence-agent-worker cadence-auth remove codex work
+```
+
+A login also registers the Cadence MCP server for that account. A new Codex account copies `~/.codex/config.toml` from the default one. The monitor reads every enabled account once per minute, and the scoring above then applies per account. A higher `priority` wins over any score. `max-jobs` limits the account's concurrent runs. `projects` and `roles` limit what it takes: `dev` is a ticket run, the others are the role bots. A named account that is signed out, or whose login a run rejects, sits out until it signs in again. A quota rejection pauses only that account, and an unstarted run moves on to the next one. For each CLI, Cadence sees the best account. The CLI counts as paused only when all its accounts are. The full list is under `accounts` in `/api/v1/agent-capacity`. The account that ran each run is recorded as `agentAccount` in `CADENCE_USAGE` and in `agent_runs.agent_account`.
+
+**From the board:** the **Agent Accounts** page lists every account with its login state, quota and reset times, active runs, priority and scope. From there you can add an account, sign it in again or out, enable or disable it, edit its settings, or remove it. The worker's capacity monitor long-polls `/api/v1/agent-accounts/commands` with its `CADENCE_TOKEN` and carries out each change, so the page works only while the monitor runs (`CADENCE_BALANCE=true`). For a Codex sign-in the page shows the sign-in link and the one-time code. For agy it shows the link and a field for the authorization code, which goes straight to the worker and is never stored. Credentials stay on the worker. The dashboard keeps the change log in memory for an hour. A first sign-in that does not finish leaves no account behind.
+
+**Claude Code and Grok Build.** Neither CLI has a command that reports remaining quota. Their accounts are balanced by active runs and priority, and a run refused for quota pauses that account for ten minutes. By default they balance only across their own accounts: a Claude Code run stays on Claude Code and a Codex run never moves to Claude Code. `CADENCE_BALANCE_CLIS` (default `codex,agy`) lists the CLIs a run may be moved between, for example `codex,agy,claude-code,grok`. The dashboard holds a run while every account it may use is paused. That now covers Claude Code too, which was never held before.
+
+Grok Build is installed from xAI's installer when the image is built (`GROK=stable`, or `none` to leave it out). Its sign-in (`grok login --device-auth`), headless flags (`-p --output-format json --always-approve --no-auto-update`) and MCP setup come from its documentation and have not been tried against an account yet. Its JSON result format is undocumented, so token usage may be missing. `cadence-mcp-setup` adds the Cadence MCP server to Grok Build only when its `mcp add` takes `--header`. Otherwise it logs that the server must be added by hand.
+
+Use several accounts only if each provider's terms allow it. Examples are separate team seats, or a work account and a personal one.
+
 ## Lockers: the PO's and BA's memory
 
 Each project gives the PO and the BA a locker in Cadence's database (table `bot_lockers`, pgvector):

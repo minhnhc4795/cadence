@@ -1,11 +1,12 @@
 import type { AgentCliKind, AgentRun } from './types.ts';
 
-export const AGENT_CLIS: AgentCliKind[] = ['codex', 'claude-code', 'agy'];
+export const AGENT_CLIS: AgentCliKind[] = ['codex', 'claude-code', 'agy', 'grok'];
 
 export const AGENT_CLI_LABELS: Record<AgentCliKind, string> = {
   codex: 'Codex CLI',
   'claude-code': 'Claude Code',
   agy: 'Agy CLI',
+  grok: 'Grok Build',
 };
 
 /**
@@ -16,6 +17,7 @@ export const AGENT_CLI_COLORS: Record<AgentCliKind, { light: string; dark: strin
   codex: { light: '#257de0', dark: '#338ced' },
   'claude-code': { light: '#f47230', dark: '#e76624' },
   agy: { light: '#00b894', dark: '#00a888' },
+  grok: { light: '#8e5cd9', dark: '#a274e8' },
 };
 
 export interface UsageTotals {

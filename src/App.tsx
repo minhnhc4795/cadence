@@ -3,6 +3,7 @@ import {
   Activity,
   FolderKanban,
   Gauge,
+  KeyRound,
   Kanban,
   Lightbulb,
   ListTodo,
@@ -13,6 +14,7 @@ import {
   Terminal,
   X,
 } from 'lucide-react';
+import { AgentAccountsView } from './components/AgentAccountsView.tsx';
 import { AgentPipelineHub } from './components/AgentPipelineHub.tsx';
 import { AgentUsageView } from './components/AgentUsageView.tsx';
 import { BacklogSprintsView } from './components/BacklogSprintsView.tsx';
@@ -29,7 +31,7 @@ import { setSessionToken, useWorkspaceRealtime, workspaceApi } from './lib/api.t
 import type { Project, Task, TaskStatus, TaskType } from './shared/types.ts';
 import { DEFAULT_TASK_STATUS, isDelivered } from './shared/workflow.ts';
 
-type ViewId = 'projects' | 'board' | 'backlog' | 'epics' | 'velocity' | 'usage' | 'agents';
+type ViewId = 'projects' | 'board' | 'backlog' | 'epics' | 'velocity' | 'usage' | 'accounts' | 'agents';
 
 const SELECTED_PROJECT_STORAGE_KEY = 'cadence:selected-project';
 
@@ -48,6 +50,7 @@ const NAV_ITEMS: { id: ViewId; label: string; icon: typeof Kanban }[] = [
   { id: 'epics', label: 'Epics & Ideas', icon: Lightbulb },
   { id: 'velocity', label: 'Velocity & Insights', icon: Activity },
   { id: 'usage', label: 'Agent Usage', icon: Gauge },
+  { id: 'accounts', label: 'Agent Accounts', icon: KeyRound },
   { id: 'agents', label: 'Agent & n8n Pipelines', icon: Terminal },
 ];
 
@@ -436,6 +439,9 @@ export default function App() {
               onEditProject={(project) => setProjectModal({ project })}
               onDeleteProject={handleDeleteProject}
             />
+          ) : activeView === 'accounts' ? (
+            // Worker accounts serve every project, so this page works without one too.
+            <AgentAccountsView projectKeys={state.projects.map((p) => p.key)} />
           ) : activeView === 'agents' ? (
             // Tokens, n8n and MCP settings are workspace-wide, so this page works without a project.
             <AgentPipelineHub

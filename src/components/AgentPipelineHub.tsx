@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react';
 import { Check, Copy, Download, KeyRound, Play, Plug, Trash2 } from 'lucide-react';
 import { buildN8nWorkflowJson } from '../shared/agentCommands.ts';
+import { AGENT_CLI_LABELS, AGENT_CLIS } from '../shared/usage.ts';
 import {
   MCP_CLIENTS,
   MCP_TARGETS,
@@ -40,11 +41,8 @@ interface AgentPipelineHubProps {
   }) => Promise<void>;
 }
 
-const CLI_TABS: { id: AgentCliKind; label: string; binary: string }[] = [
-  { id: 'codex', label: 'Codex CLI', binary: 'codex' },
-  { id: 'claude-code', label: 'Claude Code', binary: 'claude' },
-  { id: 'agy', label: 'Agy CLI', binary: 'agy' },
-];
+const CLI_BINARIES: Record<AgentCliKind, string> = { codex: 'codex', 'claude-code': 'claude', agy: 'agy', grok: 'grok' };
+const CLI_TABS = AGENT_CLIS.map((id) => ({ id, label: AGENT_CLI_LABELS[id], binary: CLI_BINARIES[id] }));
 
 export function AgentPipelineHub({
   projectKey,
@@ -272,9 +270,11 @@ curl -sS -X PATCH "${origin}/api/v1/tasks/$TASK_KEY/status" \\
               className="h-9 rounded-md border border-slate-200 bg-white px-2.5 text-xs text-slate-700 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200"
             >
               <option value="n8n">Local n8n</option>
-              <option value="codex">Codex CLI</option>
-              <option value="claude-code">Claude Code</option>
-              <option value="agy">Agy CLI</option>
+              {AGENT_CLIS.map((cli) => (
+                <option key={cli} value={cli}>
+                  {AGENT_CLI_LABELS[cli]}
+                </option>
+              ))}
               <option value="all">All Agents</option>
             </select>
             <button
@@ -690,9 +690,11 @@ curl -sS -X PATCH "${origin}/api/v1/tasks/$TASK_KEY/status" \\
                   onChange={(e) => setTestAgent(e.target.value as AgentCliKind)}
                   className="mt-1 w-full rounded-md border border-slate-200 bg-white px-2.5 py-2 text-xs text-slate-900 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                 >
-                  <option value="codex">Codex CLI</option>
-                  <option value="claude-code">Claude Code</option>
-                  <option value="agy">Agy CLI</option>
+                  {AGENT_CLIS.map((cli) => (
+                    <option key={cli} value={cli}>
+                      {AGENT_CLI_LABELS[cli]}
+                    </option>
+                  ))}
                 </select>
               </div>
             </div>

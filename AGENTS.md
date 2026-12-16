@@ -4,6 +4,7 @@ Cadence is a sprint board (React + Vite, `src/`) with an Express API, an MCP ser
 
 - **Set up the stack from scratch:** follow [docs/agent-setup.md](docs/agent-setup.md) step by step. Every step has a check; do not go on until it passes.
 - **Create the role bots** (PO, BA, SM, Bug Police, QC, Tech Lead) for a project: [docs/bots.md](docs/bots.md).
+- **Run agents on a local LLM** (llama.cpp findings and model choice): [docs/local-llm.md](docs/local-llm.md).
 
 ## Working in this repo
 

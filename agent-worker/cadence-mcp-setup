@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
-# Registers the Cadence MCP server with Claude Code, Codex and agy for the `agent` user.
+# Registers the Cadence MCP server with Claude Code, Codex, agy and Grok Build for the `agent` user.
 # The entrypoint runs it on every start, so a changed CADENCE_URL or CADENCE_TOKEN takes effect
 # on restart. Run it by hand with:  docker exec -u agent cadence-agent-worker cadence-mcp-setup
+# Every account made with cadence-auth gets it too. `cadence-mcp-setup <codex|agy> <name>`
+# sets up that one account only (cadence-auth runs it after a login).
 set -uo pipefail
 
 if [ -r /etc/cadence-agent.env ]; then . /etc/cadence-agent.env; fi
@@ -26,22 +28,63 @@ step() {
   fi
 }
 
-# Claude Code keeps the header in ~/.claude.json (user scope, every project).
-if command -v claude > /dev/null; then
-  timeout 30 claude mcp remove --scope user "$name" > /dev/null 2>&1
-  step "claude-code" claude mcp add --scope user --transport http "$name" "$url" \
+only_cli="${1:-}" only_name="${2:-}"
+accounts_dir="${CADENCE_ACCOUNTS_DIR:-$HOME/.cadence-accounts}"
+
+# Claude Code keeps the header in its config (~/.claude.json, or CLAUDE_CONFIG_DIR), user scope.
+setup_claude-code() {
+  local label="$1"; shift
+  timeout 30 env "$@" claude mcp remove --scope user "$name" > /dev/null 2>&1
+  step "$label" env "$@" claude mcp add --scope user --transport http "$name" "$url" \
     --header "Authorization: Bearer $CADENCE_TOKEN"
-fi
+}
 
 # Codex reads the token from CADENCE_TOKEN at run time, which cadence-run exports.
-if command -v codex > /dev/null; then
-  timeout 30 codex mcp remove "$name" > /dev/null 2>&1
-  step "codex" codex mcp add "$name" --url "$url" --bearer-token-env-var CADENCE_TOKEN
-fi
+setup_codex() {
+  local label="$1"; shift
+  timeout 30 env "$@" codex mcp remove "$name" > /dev/null 2>&1
+  step "$label" env "$@" codex mcp add "$name" --url "$url" --bearer-token-env-var CADENCE_TOKEN
+}
 
 # agy keeps the header in ~/.gemini/config/mcp_config.json.
-if command -v agy > /dev/null; then
-  step "agy" agy mcp add --type http --header "Authorization: Bearer $CADENCE_TOKEN" "$name" "$url"
-fi
+setup_agy() {
+  local label="$1"; shift
+  step "$label" env "$@" agy mcp add --type http --header "Authorization: Bearer $CADENCE_TOKEN" "$name" "$url"
+}
+
+# Grok Build (~/.grok). Its documentation shows `mcp add --transport http` but no header option, so
+# the header is passed only when this build of grok lists one; otherwise it is left to set by hand.
+setup_grok() {
+  local label="$1"; shift
+  if ! timeout 30 env "$@" grok mcp add --help 2>&1 | grep -q -- '--header'; then
+    echo "cadence-mcp-setup: $label skipped (this grok has no --header for mcp add; add the Cadence server by hand)" >&2
+    return
+  fi
+  timeout 30 env "$@" grok mcp remove "$name" > /dev/null 2>&1
+  step "$label" env "$@" grok mcp add --transport http --header "Authorization: Bearer $CADENCE_TOKEN" "$name" "$url"
+}
+
+# The account's environment, as accounts.mjs gives it: a config variable, or HOME.
+account_env() {
+  case "$1" in
+    codex) printf 'CODEX_HOME=%s' "$2/.codex" ;;
+    claude-code) printf 'CLAUDE_CONFIG_DIR=%s' "$2/.claude" ;;
+    *) printf 'HOME=%s' "$2" ;;
+  esac
+}
+
+declare -A bins=([codex]=codex [agy]=agy [claude-code]=claude [grok]=grok)
+# The default account ("default"), then each named account.
+for cli in claude-code codex agy grok; do
+  [ -z "$only_cli" ] || [ "$only_cli" = "$cli" ] || continue
+  command -v "${bins[$cli]}" > /dev/null || continue
+  if [ -z "$only_name" ] || [ "$only_name" = default ]; then "setup_$cli" "$cli" "HOME=$HOME"; fi
+  for dir in "$accounts_dir/$cli"/*/; do
+    account="$(basename "$dir")"
+    [ -d "$dir/home" ] && [ "$account" != default ] || continue
+    [ -z "$only_name" ] || [ "$only_name" = "$account" ] || continue
+    "setup_$cli" "$cli/$account" "$(account_env "$cli" "${dir}home")"
+  done
+done
 
 exit $status

@@ -3,6 +3,7 @@ import { CheckCircle2, Download, XCircle } from 'lucide-react';
 import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis, type TooltipContentProps } from 'recharts';
 import type { NameType, ValueType } from 'recharts/types/component/DefaultTooltipContent';
 import { workspaceApi } from '../lib/api.ts';
+import { formatWhen } from './AgentAccountsView.tsx';
 import type { AgentCapacity, AgentCliKind, AgentRun, BotRole, Task } from '../shared/types.ts';
 import { BOT_ROLE_LABELS } from '../shared/workflow.ts';
 import {
@@ -90,7 +91,7 @@ function CapacityPanel() {
     <section aria-label="Worker capacity" className="space-y-3">
       <h2 className="font-semibold text-slate-900 dark:text-slate-100">Quota remaining · All projects</h2>
       <div className="grid gap-4 md:grid-cols-2">
-        {(['codex', 'agy'] as const).map(cli => {
+        {AGENT_CLIS.filter((cli) => cli === 'codex' || cli === 'agy' || data?.[cli]).map(cli => {
           const q = data?.[cli];
           const fresh = q && Date.now() - q.checkedAt < 180000;
           const blocked = q && q.blockedUntil > Date.now();
@@ -99,7 +100,7 @@ function CapacityPanel() {
               <div className="flex justify-between gap-2">
                 <strong className="text-slate-900 dark:text-slate-100">{AGENT_CLI_LABELS[cli]}</strong>
                 <span className="text-xs text-slate-500 dark:text-slate-400">
-                  {blocked ? 'Retry after ' + new Date(q.blockedUntil).toLocaleTimeString() :
+                  {blocked ? 'Retry after ' + formatWhen(q.blockedUntil) :
                     fresh ? q.active + ' running · ' + new Date(q.checkedAt).toLocaleTimeString() : 'Quota unavailable'}
                 </span>
               </div>
@@ -163,7 +164,7 @@ export function AgentUsageView({ runs, tasks, darkMode, onSelectTask }: AgentUsa
     for (let i = rangeDays - 1; i >= 0; i -= 1) {
       const date = new Date(Date.now() - i * 86_400_000);
       const day = localDay(date.toISOString());
-      rows.set(day, { day, label: fmt.format(date), runs: 0, codex: 0, 'claude-code': 0, agy: 0 });
+      rows.set(day, { day, label: fmt.format(date), runs: 0, ...(Object.fromEntries(AGENT_CLIS.map((c) => [c, 0])) as Record<AgentCliKind, number>) });
     }
     for (const run of filteredRuns) {
       const row = rows.get(localDay(run.finishedAt));

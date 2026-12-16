@@ -1,0 +1,211 @@
+# Cadence staging: Supabase, the dashboard and an agent worker built from this checkout, in one
+# compose project with its own containers, volumes, network and ports. It never touches the live
+# stack (cadence-supabase, cadence-dashboard, cadence-agent-worker) and is not wired to n8n, so
+# nothing is dispatched to agents.
+#
+#   node staging/init-env.mjs                      # once: staging/.env with fresh keys and token
+#   docker compose -f staging/docker-compose.yml up --build -d
+#   docker compose -f staging/docker-compose.yml down -v   # remove it, data included
+#
+# Dashboard http://127.0.0.1:3101, Supabase Studio http://127.0.0.1:3110, worker ssh -p 2223.
+name: cadence-staging
+
+x-supabase-image: &pg supabase/postgres:15.8.1.085
+
+services:
+  db:
+    image: *pg
+    restart: unless-stopped
+    command: ["postgres", "-c", "config_file=/etc/postgresql/postgresql.conf", "-c", "log_min_messages=fatal"]
+    environment:
+      POSTGRES_HOST: /var/run/postgresql
+      PGPORT: 5432
+      POSTGRES_PORT: 5432
+      PGPASSWORD: ${POSTGRES_PASSWORD:?run node staging/init-env.mjs}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      PGDATABASE: postgres
+      POSTGRES_DB: postgres
+      JWT_SECRET: ${JWT_SECRET}
+      JWT_EXP: 3600
+    volumes:
+      - ../supabase/volumes/db/roles.sql:/docker-entrypoint-initdb.d/init-scripts/99-roles.sql:ro
+      - ../supabase/volumes/db/jwt.sql:/docker-entrypoint-initdb.d/init-scripts/99-jwt.sql:ro
+      - db_data:/var/lib/postgresql/data
+    ports:
+      - "127.0.0.1:${STAGING_POSTGRES_PORT:-3120}:5432"
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres", "-h", "localhost"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 60s
+
+  migrate:
+    image: *pg
+    restart: "no"
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      PGHOST: db
+      PGPORT: 5432
+      PGUSER: postgres
+      PGPASSWORD: ${POSTGRES_PASSWORD}
+      PGDATABASE: postgres
+    volumes:
+      - ../supabase/migrations:/migrations:ro
+    entrypoint:
+      - bash
+      - -ec
+      - |
+        for f in /migrations/*.sql; do
+          echo "Applying $$f"
+          psql -v ON_ERROR_STOP=1 -q -f "$$f"
+        done
+        echo "Migrations applied."
+
+  rest:
+    image: postgrest/postgrest:v12.2.12
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    command: ["postgrest"]
+    environment:
+      PGRST_DB_URI: postgres://authenticator:${POSTGRES_PASSWORD}@db:5432/postgres
+      PGRST_DB_SCHEMAS: public
+      PGRST_DB_ANON_ROLE: anon
+      PGRST_JWT_SECRET: ${JWT_SECRET}
+      PGRST_DB_USE_LEGACY_GUCS: "false"
+      PGRST_APP_SETTINGS_JWT_SECRET: ${JWT_SECRET}
+      PGRST_APP_SETTINGS_JWT_EXP: 3600
+
+  meta:
+    image: supabase/postgres-meta:v0.91.0
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      PG_META_PORT: 8080
+      PG_META_DB_HOST: db
+      PG_META_DB_PORT: 5432
+      PG_META_DB_NAME: postgres
+      PG_META_DB_USER: supabase_admin
+      PG_META_DB_PASSWORD: ${POSTGRES_PASSWORD}
+
+  studio:
+    image: supabase/studio:2025.06.30-sha-6f5982d
+    restart: unless-stopped
+    depends_on:
+      meta:
+        condition: service_started
+    environment:
+      HOSTNAME: "::"
+      STUDIO_PG_META_URL: http://meta:8080
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      DEFAULT_ORGANIZATION_NAME: Cadence staging
+      DEFAULT_PROJECT_NAME: Cadence staging
+      SUPABASE_URL: http://kong:8000
+      SUPABASE_PUBLIC_URL: http://127.0.0.1:${STAGING_KONG_PORT:-3110}
+      SUPABASE_ANON_KEY: ${ANON_KEY}
+      SUPABASE_SERVICE_KEY: ${SERVICE_ROLE_KEY}
+      AUTH_JWT_SECRET: ${JWT_SECRET}
+      NEXT_PUBLIC_ENABLE_LOGS: "false"
+
+  kong:
+    image: kong:2.8.1
+    restart: unless-stopped
+    depends_on:
+      rest:
+        condition: service_started
+      studio:
+        condition: service_started
+    ports:
+      - "127.0.0.1:${STAGING_KONG_PORT:-3110}:8000"
+    environment:
+      KONG_DATABASE: "off"
+      KONG_DECLARATIVE_CONFIG: /home/kong/kong.yml
+      KONG_DNS_ORDER: LAST,A,CNAME
+      KONG_PLUGINS: request-transformer,cors,key-auth,acl,basic-auth
+      KONG_NGINX_PROXY_PROXY_BUFFER_SIZE: 160k
+      KONG_NGINX_PROXY_PROXY_BUFFERS: 64 160k
+      SUPABASE_ANON_KEY: ${ANON_KEY}
+      SUPABASE_SERVICE_KEY: ${SERVICE_ROLE_KEY}
+      DASHBOARD_USERNAME: supabase
+      DASHBOARD_PASSWORD: ${DASHBOARD_PASSWORD}
+    volumes:
+      - ../supabase/volumes/api/kong.yml:/home/kong/temp.yml:ro
+    entrypoint: bash -c 'eval "echo \"$$(cat ~/temp.yml)\"" > ~/kong.yml && /docker-entrypoint.sh kong docker-start'
+
+  cadence:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    init: true
+    depends_on:
+      rest:
+        condition: service_started
+    ports:
+      - "127.0.0.1:${STAGING_CADENCE_PORT:-3101}:3000"
+    environment:
+      NODE_ENV: production
+      APP_URL: http://127.0.0.1:${STAGING_CADENCE_PORT:-3101}
+      SUPABASE_URL: http://kong:8000
+      SUPABASE_SERVICE_ROLE_KEY: ${SERVICE_ROLE_KEY}
+      AGENT_API_TOKEN: ${AGENT_API_TOKEN}
+      # No n8n: moving a ticket dispatches nothing.
+      N8N_DISPATCH_WEBHOOK_URL: ""
+      N8N_ROLE_BOTS_URL: ""
+      EMBEDDINGS_URL: ""
+      WORKSPACE_PASSCODE: ${WORKSPACE_PASSCODE:-}
+      CADENCE_SEED_DEMO: "true"
+    restart: unless-stopped
+
+  agent-worker:
+    build:
+      context: ../agent-worker
+      args:
+        RUST_TOOLCHAIN: none
+        BROWSER: none
+        # Grok Build is left out of staging unless asked for: STAGING_GROK=stable.
+        GROK: ${STAGING_GROK:-none}
+    hostname: cadence-staging-worker
+    init: true
+    depends_on:
+      cadence:
+        condition: service_started
+    environment:
+      AUTHORIZED_KEYS: ${AUTHORIZED_KEYS:-}
+      CADENCE_URL: http://cadence:3000
+      CADENCE_TOKEN: ${AGENT_API_TOKEN}
+      CADENCE_MCP: "true"
+      CADENCE_BALANCE: "true"
+      CADENCE_ISOLATION: clone
+      CADENCE_RUNS_DIR: /runs
+      CADENCE_REPOS_DIR: /repos
+      CADENCE_BUNDLES_DIR: /bundles
+      GIT_USER_NAME: Cadence Staging Agent
+      GIT_USER_EMAIL: agent@cadence-staging.local
+    volumes:
+      # Its own empty workspace and repos: a staging run can never push to a real repo.
+      - workspace:/workspace
+      - repos:/repos
+      - agent_home:/home/agent
+      - agent_hostkeys:/etc/ssh/hostkeys
+      - agent_runs:/runs
+      - bundles:/bundles
+    ports:
+      - "127.0.0.1:${STAGING_AGENT_SSH_PORT:-2223}:2222"
+    restart: unless-stopped
+
+volumes:
+  db_data:
+  workspace:
+  repos:
+  agent_home:
+  agent_hostkeys:
+  agent_runs:
+  bundles:

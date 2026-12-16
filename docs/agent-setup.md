@@ -132,6 +132,8 @@ docker exec -it -u agent cadence-agent-worker codex login --device-auth
 docker exec -it -u agent cadence-agent-worker agy login
 ```
 
+More Codex or agy accounts for the balancing: `cadence-auth login <codex|agy> <name>` (see [Several accounts per CLI](bots.md#several-accounts-per-cli)).
+
 **Check:**
 
 ```sh

@@ -3,3 +3,4 @@
 agent-worker/cadence-run text eol=lf
 agent-worker/sshd_config text eol=lf
 agent-worker/cadence-mcp-setup text eol=lf
+*.mjs text eol=lf

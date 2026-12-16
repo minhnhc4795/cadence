@@ -316,6 +316,7 @@ const toAgentRun = (r: Row): AgentRun => {
     costUsd: optNumber(r.cost_usd),
     numTurns: optNumber(r.num_turns),
     orchestrated: r.orchestrated === true ? true : undefined,
+    agentAccount: r.agent_account ?? undefined,
   };
   for (const [key, value] of Object.entries(optional)) {
     if (value !== undefined) (run as unknown as Record<string, unknown>)[key] = value;
@@ -346,6 +347,7 @@ const fromAgentRun = (a: AgentRun): Row => ({
   cost_usd: a.costUsd ?? null,
   num_turns: a.numTurns ?? null,
   orchestrated: a.orchestrated === true,
+  agent_account: a.agentAccount ?? null,
 });
 
 const fromActivity = (a: ActivityEvent): Row => ({

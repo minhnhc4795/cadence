@@ -12,7 +12,7 @@ export type TaskPriority = 'low' | 'medium' | 'high' | 'urgent';
 export type TaskType = 'story' | 'bug' | 'task' | 'chore' | 'epic';
 /** An epic's lifecycle (instead of the seven delivery statuses). Rules live in ./workflow.ts. */
 export type EpicState = 'idea' | 'proposed' | 'active' | 'done' | 'rejected';
-export type AgentCliKind = 'codex' | 'claude-code' | 'agy';
+export type AgentCliKind = 'codex' | 'claude-code' | 'agy' | 'grok';
 export type BotRole = 'po' | 'ba' | 'sm' | 'bug-police' | 'qc' | 'tech-lead';
 export type AssigneeKind = 'human' | 'agent';
 export type PipelineState = 'idle' | 'queued' | 'claimed' | 'running' | 'completed' | 'failed';
@@ -91,6 +91,8 @@ export interface AgentRunUsage {
   costUsd?: number;
   numTurns?: number;
   model?: string;
+  /** The worker account that ran it (cadence-auth): "default" or a named Codex/agy login. */
+  agentAccount?: string;
   /** Run with the orchestrate label: the agent split the work across subagents. */
   orchestrated?: boolean;
 }
@@ -320,10 +322,73 @@ export interface CapacityWindow {
   reset: number | null;
 }
 
-export type AgentCapacity = Record<'codex' | 'agy', {
+export interface CliCapacity {
   short: CapacityWindow;
   week: CapacityWindow;
   active: number;
   checkedAt: number;
   blockedUntil: number;
-}>;
+}
+
+/** One worker login (cadence-auth). Credentials stay on the worker; this is its metadata and quota. */
+export interface AccountCapacity extends CliCapacity {
+  cli: AgentCliKind;
+  name: string;
+  enabled: boolean;
+  /** null: the worker could not tell. */
+  loggedIn: boolean | null;
+  priority: number;
+  /** 0: no limit. */
+  maxJobs: number;
+  /** Project keys and roles it is limited to; empty means all. */
+  projects: string[];
+  roles: string[];
+}
+
+/**
+ * Per CLI, the best of its accounts (paused only while all are); then every account. `pool` names
+ * the CLIs a run may be switched between (CADENCE_BALANCE_CLIS, default codex and agy); a CLI outside
+ * it balances across its own accounts only. Older workers report codex and agy alone.
+ */
+export type AgentCapacity = Record<'codex' | 'agy', CliCapacity> &
+  Partial<Record<'claude-code' | 'grok', CliCapacity>> & { accounts?: AccountCapacity[]; pool?: AgentCliKind[] };
+
+/** The settings of a worker account that the board can change. */
+export interface AccountSettings {
+  enabled: boolean;
+  priority: number;
+  maxJobs: number;
+  projects: string[];
+  roles: string[];
+}
+
+export type AccountJobAction = 'login' | 'logout' | 'remove' | 'set';
+export type AccountJobState = 'queued' | 'running' | 'awaiting_user' | 'awaiting_code' | 'succeeded' | 'failed';
+
+/**
+ * One account change asked for on the board and carried out by the worker. A login shows the
+ * provider's sign-in URL (and Codex's one-time code); agy then waits for the authorization code.
+ * Jobs live in the dashboard's memory only; credentials and authorization codes are never stored.
+ */
+export interface AccountJob {
+  id: string;
+  action: AccountJobAction;
+  cli: AgentCliKind;
+  name: string;
+  state: AccountJobState;
+  url?: string;
+  userCode?: string;
+  message?: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface AgentAccountsState {
+  accounts: AccountCapacity[];
+  /** When the worker last reported capacity (ms epoch), 0 if never. */
+  reportedAt: number;
+  /** Whether the worker is listening for account commands right now. */
+  workerConnected: boolean;
+  jobs: AccountJob[];
+  now: number;
+}
