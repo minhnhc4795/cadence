@@ -327,6 +327,26 @@
     },
     {
       "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 18 * * 1-5"
+            }
+          ]
+        }
+      },
+      "id": "schedule-qc",
+      "name": "QC schedule",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        200,
+        1110
+      ]
+    },
+    {
+      "parameters": {
         "httpMethod": "POST",
         "path": "cadence-bots/PROJECT_KEY/release",
         "authentication": "headerAuth",
@@ -464,6 +484,17 @@
         [
           {
             "node": "SM bot (SSH)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "QC schedule": {
+      "main": [
+        [
+          {
+            "node": "QC bot (SSH)",
             "type": "main",
             "index": 0
           }
